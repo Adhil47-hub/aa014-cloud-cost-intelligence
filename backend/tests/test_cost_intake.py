@@ -1,27 +1,82 @@
+from datetime import date
 
+import pytest
+
+from app.agents.cost_intake_agent import run_cost_intake
+from app.config import FinOpsPolicy
 from app.models.cost_event import CostEvent
-from app.agents.cost_inatake_agent import run_cost_intake
 
 
-event = CostEvent(
-    resource_id="VM-001",
-    resource_name="Production Server",
-    resource_type="Virtual Machine",
-    cost_period_start="2026-12-01",
-    cost_period_end="2026-12-31",
-    current_cost=160000,
-    baseline_cost=100000,
-    budget_threshold=150000,
-    owner="Development Team",
-    tags={"environment": "production"},
-    planned_change=True
-)
+def test_valid_event_is_accepted(policy, event):
+    validated_event, validation = run_cost_intake(event, policy)
 
-validated_event, validation_result = run_cost_intake(event)
+    assert validation.is_valid is True
+    assert validation.errors == []
+    assert validation.period_days == 30
+    assert validated_event is not None
+    assert validated_event.resource_id == event.resource_id
 
-print("Validated Event:")
-print(validated_event.model_dump() if validated_event else None)
 
-print("\nValidation Result:")
-print(validation_result.model_dump())
+def test_reversed_cost_period_is_rejected(policy, make_event):
+    event = make_event(
+        cost_period_start=date(2026, 11, 30), cost_period_end=date(2026, 11, 1)
+    )
+    validated_event, validation = run_cost_intake(event, policy)
 
+    assert validation.is_valid is False
+    assert validated_event is None
+    assert any("cost_period_end" in message for message in validation.errors)
+
+
+def test_zero_baseline_is_rejected(policy, make_event):
+    validated_event, validation = run_cost_intake(make_event(baseline_cost=0), policy)
+
+    assert validation.is_valid is False
+    assert validated_event is None
+    assert any("baseline_cost" in message for message in validation.errors)
+
+
+def test_period_longer_than_policy_limit_is_rejected(policy, make_event):
+    event = make_event(
+        cost_period_start=date(2026, 10, 1), cost_period_end=date(2026, 11, 30)
+    )
+    _, validation = run_cost_intake(event, policy)
+
+    assert validation.is_valid is False
+    assert any("maximum accepted period" in message for message in validation.errors)
+
+
+def test_blank_resource_id_is_rejected(policy, event):
+    # Built around the Pydantic guard to prove the agent check is independent.
+    broken = event.model_copy(update={"resource_id": "   "})
+    _, validation = run_cost_intake(broken, policy)
+
+    assert validation.is_valid is False
+    assert any("resource_id" in message for message in validation.errors)
+
+
+def test_blank_owner_is_normalised_not_rejected(policy, make_event):
+    validated_event, validation = run_cost_intake(make_event(owner="   "), policy)
+
+    assert validation.is_valid is True
+    assert validated_event is not None
+    assert validated_event.owner is None
+
+
+def test_planned_change_without_reference_produces_warning(policy, make_event):
+    _, validation = run_cost_intake(make_event(planned_change=True), policy)
+
+    assert validation.is_valid is True
+    assert any("change_reference" in warning for warning in validation.warnings)
+
+
+def test_currency_is_upper_cased(policy, make_event):
+    validated_event, _ = run_cost_intake(make_event(currency="usd"), policy)
+    assert validated_event is not None
+    assert validated_event.currency == "USD"
+
+
+def test_intake_is_deterministic(policy, event):
+    first = run_cost_intake(event, policy)[1].model_dump()
+    second = run_cost_intake(event, policy)[1].model_dump()
+    assert first == second

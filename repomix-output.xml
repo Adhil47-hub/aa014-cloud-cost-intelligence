@@ -1,0 +1,6318 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+backend/
+  app/
+    agents/
+      __init__.py
+      budget_change_agent.py
+      cost_intake_agent.py
+      finops_decision_agent.py
+      ownership_tagging_agent.py
+      variance_agent.py
+    api/
+      __init__.py
+      routes.py
+    models/
+      __init__.py
+      agent_outputs.py
+      audit.py
+      catalog.py
+      cost_event.py
+      explanation.py
+      workflow_context.py
+    services/
+      __init__.py
+      audit_service.py
+      context_builder.py
+      evidence.py
+      explanation_service.py
+      sample_data.py
+      stores.py
+      workflow_orchestrator.py
+    __init__.py
+    config.py
+    main.py
+  tests/
+    __init__.py
+    conftest.py
+    helpers.py
+    test_api.py
+    test_audit.py
+    test_budget_change.py
+    test_context_builder.py
+    test_cost_event.py
+    test_cost_intake.py
+    test_explanation.py
+    test_finops_decision.py
+    test_ownership_tagging.py
+    test_sample_scenarios.py
+    test_variance.py
+    test_workflow_orchestrator.py
+  .gitignore
+  pytest.ini
+  requirements.txt
+frontend/
+  src/
+    components/
+      AnomalyDetail.tsx
+      AnomalyList.tsx
+      AuditTrail.tsx
+      BudgetPanel.tsx
+      CostTrend.tsx
+      EventForm.tsx
+      OwnershipPanel.tsx
+      ReviewResult.tsx
+      ui.tsx
+    api.ts
+    App.tsx
+    main.tsx
+    styles.css
+    types.ts
+  index.html
+  package.json
+  tsconfig.json
+  vite.config.ts
+.gitignore
+README.md
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="backend/app/agents/cost_intake_agent.py">
+"""Cost Intake Agent.
+
+One responsibility: validate and normalise the incoming cost event.
+
+Business validation (not transport validation) lives here: cost period order
+and length, required identifiers, numeric sanity and baseline usability.
+Pydantic already rejects wrong types and negative numbers at the API
+boundary; the agent repeats the critical checks so that a workflow created
+in code cannot bypass them.
+"""
+
+from __future__ import annotations
+
+import math
+
+from app.config import FinOpsPolicy
+from app.models.agent_outputs import ValidationOutput
+from app.models.cost_event import CostEvent
+
+AGENT_NAME = "Cost Intake Agent"
+
+CHECKED_FIELDS = [
+    "resource_id",
+    "resource_name",
+    "resource_type",
+    "cost_period_start",
+    "cost_period_end",
+    "baseline_cost",
+    "current_cost",
+    "budget_threshold",
+]
+
+
+def run_cost_intake(
+    event: CostEvent, policy: FinOpsPolicy
+) -> tuple[CostEvent | None, ValidationOutput]:
+    """Return (validated_event, validation_result).
+
+    ``validated_event`` is ``None`` when the event is invalid, so that no
+    downstream agent can build a recommendation on incomplete data.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    for field_name in ("resource_id", "resource_name", "resource_type"):
+        if not getattr(event, field_name).strip():
+            errors.append(f"{field_name} is required.")
+
+    if event.cost_period_end < event.cost_period_start:
+        errors.append(
+            "cost_period_end must be on or after cost_period_start "
+            f"({event.cost_period_start} > {event.cost_period_end})."
+        )
+
+    period_days = event.period_days()
+    if period_days <= 0:
+        errors.append("The cost period must cover at least one day.")
+    elif period_days > policy.max_period_days:
+        errors.append(
+            f"Cost period covers {period_days} days; the maximum accepted "
+            f"period is {policy.max_period_days} days."
+        )
+
+    for field_name in ("baseline_cost", "current_cost", "budget_threshold"):
+        value = getattr(event, field_name)
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            errors.append(f"{field_name} must be a finite number.")
+        elif value < 0:
+            errors.append(f"{field_name} cannot be negative.")
+
+    if event.baseline_cost == 0:
+        errors.append(
+            "baseline_cost must be greater than zero so that percentage "
+            "variance can be calculated."
+        )
+
+    if event.budget_threshold <= 0:
+        errors.append("budget_threshold must be greater than zero.")
+
+    if event.current_cost == 0:
+        warnings.append("current_cost is zero for the period; review the data feed.")
+
+    if event.planned_change and not (event.change_reference or "").strip():
+        warnings.append(
+            "A planned change is flagged but no change_reference is recorded."
+        )
+
+    validation = ValidationOutput(
+        is_valid=not errors,
+        errors=errors,
+        warnings=warnings,
+        checked_fields=list(CHECKED_FIELDS),
+        period_days=period_days if period_days > 0 else None,
+    )
+
+    if not validation.is_valid:
+        return None, validation
+
+    validated_event = event.model_copy(
+        update={
+            "owner": event.owner.strip() if event.owner and event.owner.strip() else None,
+            "change_reference": (
+                event.change_reference.strip()
+                if event.change_reference and event.change_reference.strip()
+                else None
+            ),
+            "currency": event.currency.upper(),
+        }
+    )
+    return validated_event, validation
+</file>
+
+<file path="backend/app/api/__init__.py">
+"""HTTP layer for AA014."""
+</file>
+
+<file path="backend/app/api/routes.py">
+"""FastAPI routes for AA014.
+
+The HTTP layer only adapts requests and responses. Sequencing lives in
+``app.services.workflow_orchestrator``; business logic lives in the agents.
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, status
+
+from app.config import FinOpsPolicy, get_policy
+from app.models.audit import AuditRecord
+from app.models.catalog import AnomalyRecord, ScenarioSummary, WorkflowSummary
+from app.models.cost_event import CostEvent
+from app.models.workflow_context import WorkflowContext
+from app.services.sample_data import ANOMALIES, SCENARIOS, get_anomaly
+from app.services.stores import AUDIT_STORE, WORKFLOW_STORE
+from app.services.workflow_orchestrator import run_scenario, run_workflow, summarise
+
+router = APIRouter(prefix="/api", tags=["AA014"])
+
+
+@router.get("/policy", response_model=FinOpsPolicy, summary="Active deterministic policy")
+def read_policy() -> FinOpsPolicy:
+    return get_policy()
+
+
+@router.get(
+    "/anomalies",
+    response_model=list[AnomalyRecord],
+    summary="Seeded cloud cost anomalies under review",
+)
+def list_anomalies() -> list[AnomalyRecord]:
+    return ANOMALIES
+
+
+@router.get(
+    "/anomalies/{resource_id}",
+    response_model=AnomalyRecord,
+    summary="One seeded anomaly with historical spend",
+)
+def read_anomaly(resource_id: str) -> AnomalyRecord:
+    anomaly = get_anomaly(resource_id)
+    if anomaly is None:
+        raise HTTPException(status_code=404, detail=f"Unknown resource {resource_id}")
+    return anomaly
+
+
+@router.get(
+    "/scenarios",
+    response_model=list[ScenarioSummary],
+    summary="Reproducible sample scenarios",
+)
+def list_scenarios() -> list[ScenarioSummary]:
+    return list(SCENARIOS.values())
+
+
+@router.post(
+    "/scenarios/{scenario_id}/run",
+    response_model=WorkflowContext,
+    status_code=status.HTTP_201_CREATED,
+    summary="Run one sample scenario through the full workflow",
+)
+def run_sample_scenario(scenario_id: str) -> WorkflowContext:
+    context = run_scenario(scenario_id)
+    if context is None:
+        raise HTTPException(status_code=404, detail=f"Unknown scenario {scenario_id}")
+    return context
+
+
+@router.post(
+    "/workflows",
+    response_model=WorkflowContext,
+    status_code=status.HTTP_201_CREATED,
+    summary="Submit a cost event and run the full workflow",
+)
+def create_workflow(event: CostEvent) -> WorkflowContext:
+    return run_workflow(event)
+
+
+@router.get(
+    "/workflows",
+    response_model=list[WorkflowSummary],
+    summary="Recent workflows (in-memory)",
+)
+def list_workflows() -> list[WorkflowSummary]:
+    return [summarise(context) for context in WORKFLOW_STORE.list()]
+
+
+@router.get(
+    "/workflows/{workflow_id}",
+    response_model=WorkflowContext,
+    summary="One complete workflow context",
+)
+def read_workflow(workflow_id: str) -> WorkflowContext:
+    context = WORKFLOW_STORE.get(workflow_id)
+    if context is None:
+        raise HTTPException(status_code=404, detail=f"Unknown workflow {workflow_id}")
+    return context
+
+
+@router.get("/audit", response_model=list[AuditRecord], summary="Audit trail (in-memory)")
+def list_audit_records() -> list[AuditRecord]:
+    return AUDIT_STORE.list()
+
+
+@router.get(
+    "/audit/{audit_id}",
+    response_model=AuditRecord,
+    summary="One audit record",
+)
+def read_audit_record(audit_id: str) -> AuditRecord:
+    record = AUDIT_STORE.get(audit_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"Unknown audit record {audit_id}")
+    return record
+</file>
+
+<file path="backend/app/models/__init__.py">
+"""Structured Pydantic models for AA014."""
+</file>
+
+<file path="backend/app/models/audit.py">
+"""Audit record model for AA014."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+class AuditRecord(BaseModel):
+    """Immutable record of one workflow execution."""
+
+    audit_id: str
+    workflow_id: str
+    scenario_id: str | None = None
+    executed_at: datetime
+    input_reference: dict[str, Any]
+    input_hash: str
+    policy: dict[str, Any]
+    agent_sequence: list[str] = Field(default_factory=list)
+    agent_outputs: dict[str, Any] = Field(default_factory=dict)
+    triggered_rules: list[str] = Field(default_factory=list)
+    final_actions: list[str] = Field(default_factory=list)
+    explanation_summary: str = ""
+    errors: list[str] = Field(default_factory=list)
+    fallback_status: str = "NONE"
+    status: str = "COMPLETED"
+</file>
+
+<file path="backend/app/models/catalog.py">
+"""API-facing catalogue models: seeded anomalies and sample scenarios."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from app.models.agent_outputs import ActionType, Severity
+from app.models.cost_event import CostEvent
+
+
+class MonthlySpend(BaseModel):
+    """One historical month of cost for a resource."""
+
+    month: str = Field(description="ISO year-month, for example 2026-06.")
+    cost: float
+
+
+class AnomalyRecord(BaseModel):
+    """Seeded anomaly shown in the review list."""
+
+    resource_id: str
+    resource_name: str
+    resource_type: str
+    scenario_id: str | None = None
+    description: str = ""
+    history: list[MonthlySpend] = Field(default_factory=list)
+    event: CostEvent
+    expected_actions: list[ActionType] = Field(default_factory=list)
+
+
+class ScenarioSummary(BaseModel):
+    """One reproducible sample scenario from the Product Bible."""
+
+    scenario_id: str
+    name: str
+    description: str
+    expected_actions: list[ActionType] = Field(default_factory=list)
+    event: CostEvent
+
+
+class WorkflowSummary(BaseModel):
+    """Compact view of a stored workflow for list screens."""
+
+    workflow_id: str
+    scenario_id: str | None = None
+    resource_id: str
+    resource_name: str
+    status: Literal["PENDING", "COMPLETED", "INVALID_INPUT", "FAILED"]
+    decision_status: str | None = None
+    actions: list[ActionType] = Field(default_factory=list)
+    priority: Severity | None = None
+    triggered_rules: list[str] = Field(default_factory=list)
+    submitted_at: datetime
+    completed_at: datetime | None = None
+    audit_reference: str | None = None
+</file>
+
+<file path="backend/app/models/explanation.py">
+"""Explanation and evidence models for AA014."""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+from app.models.agent_outputs import EvidenceItem
+
+
+class Explanation(BaseModel):
+    """Explanation built only from workflow state, agent outputs and rules."""
+
+    headline: str
+    narrative: list[str] = Field(default_factory=list)
+    rule_reasons: list[str] = Field(default_factory=list)
+    evidence: list[EvidenceItem] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    guardrails: list[str] = Field(default_factory=list)
+</file>
+
+<file path="backend/app/services/__init__.py">
+"""Orchestration, explanation, audit and sample-data services for AA014."""
+</file>
+
+<file path="backend/app/services/audit_service.py">
+"""Audit record builder for AA014."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timezone
+
+from app.config import FinOpsPolicy, get_policy
+from app.models.audit import AuditRecord
+from app.models.workflow_context import WorkflowContext
+from app.services.stores import AUDIT_STORE, AuditStore
+
+
+def _input_hash(payload: dict) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def build_audit_record(
+    context: WorkflowContext, policy: FinOpsPolicy | None = None
+) -> AuditRecord:
+    """Create the audit record for a completed workflow."""
+    policy = policy or get_policy()
+    input_payload = context.cost_event.model_dump(mode="json")
+    decision = context.final_recommendation
+
+    agent_outputs = {
+        trace.agent: {
+            "step": trace.step,
+            "status": trace.status,
+            "summary": trace.summary,
+            "output": trace.output,
+            "duration_ms": trace.duration_ms,
+        }
+        for trace in context.agent_outputs
+    }
+
+    fallback_status = "NONE"
+    if context.status == "FAILED":
+        fallback_status = "AGENT_FAILURE"
+    elif context.status == "INVALID_INPUT":
+        fallback_status = "INPUT_REJECTED"
+
+    return AuditRecord(
+        audit_id=f"AUD-{context.workflow_id}",
+        workflow_id=context.workflow_id,
+        scenario_id=context.scenario_id,
+        executed_at=datetime.now(timezone.utc),
+        input_reference={"cost_event": input_payload},
+        input_hash=_input_hash(input_payload),
+        policy=policy.as_report(),
+        agent_sequence=context.agent_sequence,
+        agent_outputs=agent_outputs,
+        triggered_rules=decision.triggered_rules if decision else [],
+        final_actions=decision.actions if decision else [],
+        explanation_summary=(
+            context.explanation.headline if context.explanation else ""
+        ),
+        errors=list(context.errors),
+        fallback_status=fallback_status,
+        status=context.status,
+    )
+
+
+def record_audit(
+    context: WorkflowContext,
+    policy: FinOpsPolicy | None = None,
+    store: AuditStore | None = None,
+) -> AuditRecord:
+    """Build and store the audit record, then return it."""
+    record = build_audit_record(context, policy)
+    (store or AUDIT_STORE).add(record)
+    return record
+</file>
+
+<file path="backend/app/services/evidence.py">
+"""Evidence helpers shared by the decision engine and the explanation builder.
+
+Evidence is read from agent outputs only. Nothing is invented: a metric is
+reported only when the agent that owns it produced a value.
+"""
+
+from __future__ import annotations
+
+from app.models.agent_outputs import EvidenceItem
+from app.models.workflow_context import WorkflowContext
+
+
+def _money(value: float, currency: str) -> str:
+    return f"{value:,.2f} {currency}"
+
+
+def collect_evidence(context: WorkflowContext) -> list[EvidenceItem]:
+    """Return ordered evidence items grounded in the workflow state."""
+    currency = context.cost_event.currency
+    evidence: list[EvidenceItem] = []
+
+    variance = context.variance_metrics
+    if variance is not None:
+        evidence.append(
+            EvidenceItem(
+                source_agent="Variance Agent",
+                metric="Baseline cost",
+                value=_money(variance.baseline_cost, currency),
+                detail="Historical baseline supplied with the cost event.",
+            )
+        )
+        evidence.append(
+            EvidenceItem(
+                source_agent="Variance Agent",
+                metric="Current cost",
+                value=_money(variance.current_cost, currency),
+                detail="Current spend for the submitted cost period.",
+            )
+        )
+        evidence.append(
+            EvidenceItem(
+                source_agent="Variance Agent",
+                metric="Absolute variance",
+                value=_money(variance.absolute_variance, currency),
+                detail=f"Direction: {variance.direction}.",
+            )
+        )
+        evidence.append(
+            EvidenceItem(
+                source_agent="Variance Agent",
+                metric="Percentage variance",
+                value=f"{variance.percentage_variance:+.2f}%",
+                detail=(
+                    f"Severity {variance.severity} using bands "
+                    f"MEDIUM >= {variance.thresholds.get('medium_variance_percent')}% "
+                    f"and HIGH >= {variance.thresholds.get('high_variance_percent')}%."
+                ),
+            )
+        )
+
+    ownership = context.ownership_status
+    if ownership is not None:
+        evidence.append(
+            EvidenceItem(
+                source_agent="Ownership & Tagging Agent",
+                metric="Owner",
+                value=ownership.owner or "missing",
+                detail=(
+                    "Ownership is recorded."
+                    if ownership.owner_found
+                    else "No accountable owner is recorded for this resource."
+                ),
+            )
+        )
+        evidence.append(
+            EvidenceItem(
+                source_agent="Ownership & Tagging Agent",
+                metric="Required tags",
+                value=(
+                    "all present"
+                    if ownership.required_tags_present
+                    else f"missing {', '.join(ownership.missing_tags)}"
+                ),
+                detail=f"Required tags: {', '.join(ownership.required_tags)}.",
+            )
+        )
+
+    budget = context.budget_flags
+    if budget is not None:
+        evidence.append(
+            EvidenceItem(
+                source_agent="Budget & Change Agent",
+                metric="Budget threshold",
+                value=_money(budget.budget_threshold, currency),
+                detail=(
+                    "Current spend is above budget."
+                    if budget.budget_breached
+                    else "Current spend is within budget."
+                ),
+            )
+        )
+        evidence.append(
+            EvidenceItem(
+                source_agent="Budget & Change Agent",
+                metric="Budget utilisation",
+                value=f"{budget.budget_utilisation_percent:.2f}%",
+                detail=f"Budget excess {_money(budget.budget_excess, currency)}.",
+            )
+        )
+        reference = budget.change_reference or "none recorded"
+        evidence.append(
+            EvidenceItem(
+                source_agent="Budget & Change Agent",
+                metric="Planned change",
+                value="approved change recorded" if budget.planned_change else "none",
+                detail=f"Change reference: {reference}.",
+            )
+        )
+
+    return evidence
+</file>
+
+<file path="backend/app/services/explanation_service.py">
+"""Explanation builder.
+
+The explanation is derived from the workflow state only: validation result,
+agent outputs and triggered rules.  It never adds evidence that the agents
+did not produce.
+"""
+
+from __future__ import annotations
+
+from app.models.agent_outputs import ACTION_ORDER
+from app.models.explanation import Explanation
+from app.models.workflow_context import WorkflowContext
+
+
+def build_explanation(context: WorkflowContext) -> Explanation:
+    decision = context.final_recommendation
+    if decision is None:
+        return Explanation(
+            headline="No recommendation is available for this workflow.",
+            narrative=["The FinOps Decision Agent did not produce an output."],
+            limitations=["Workflow state is incomplete."],
+        )
+
+    guardrails = list(decision.guardrails)
+    limitations: list[str] = []
+
+    if decision.decision_status != "RECOMMENDED":
+        if decision.decision_status == "INVALID_INPUT":
+            headline = (
+                "Input rejected by the Cost Intake Agent. "
+                "No review recommendation was produced."
+            )
+            narrative = [
+                "The submitted cost event did not pass validation, so the domain "
+                "agents were not executed.",
+                "Invalid input: " + "; ".join(decision.reasons),
+            ]
+        else:
+            headline = (
+                "Workflow incomplete. No review recommendation was produced."
+            )
+            narrative = [
+                "One or more domain agents did not return an output. The decision "
+                "engine does not produce a recommendation from an incomplete "
+                "workflow."
+            ] + decision.reasons
+        limitations.extend(context.errors)
+        return Explanation(
+            headline=headline,
+            narrative=narrative,
+            rule_reasons=decision.reasons,
+            evidence=decision.evidence,
+            limitations=limitations,
+            guardrails=guardrails,
+        )
+
+    actions = [action for action in ACTION_ORDER if action in decision.actions]
+    action_text = ", ".join(actions)
+    headline = (
+        f"{len(actions)} recommendation{'s' if len(actions) != 1 else ''} "
+        f"for {context.cost_event.resource_id}: {action_text}."
+    )
+
+    narrative: list[str] = []
+    executed = ", ".join(context.agent_sequence)
+    if executed:
+        narrative.append(f"Agents executed: {executed}.")
+
+    validation = context.validation_result
+    if validation is not None:
+        narrative.append(
+            f"Cost Intake Agent accepted the event for a "
+            f"{validation.period_days}-day period."
+            if validation.is_valid
+            else "Cost Intake Agent rejected the event."
+        )
+        limitations.extend(validation.warnings)
+
+    variance = context.variance_metrics
+    if variance is not None:
+        narrative.append(
+            "Variance Agent measured a "
+            f"{variance.direction.lower()} of {variance.absolute_variance:,.2f} "
+            f"{context.cost_event.currency} ({variance.percentage_variance:+.2f}%), "
+            f"severity {variance.severity}."
+        )
+
+    ownership = context.ownership_status
+    if ownership is not None:
+        if ownership.is_compliant:
+            narrative.append(
+                "Ownership & Tagging Agent found an owner and all required tags."
+            )
+        else:
+            gaps = ", ".join(ownership.missing_metadata) or "unknown"
+            narrative.append(
+                f"Ownership & Tagging Agent found allocation gaps: {gaps}."
+            )
+
+    budget = context.budget_flags
+    if budget is not None:
+        budget_statement = (
+            f"Budget & Change Agent measured {budget.budget_utilisation_percent:.2f}% "
+            f"budget utilisation ({budget.budget_excess:,.2f} "
+            f"{context.cost_event.currency} above threshold)"
+            if budget.budget_breached
+            else "Budget & Change Agent found spend within the budget threshold"
+        )
+        change_statement = (
+            f"an approved planned change is recorded "
+            f"({budget.change_reference or 'no reference'})"
+            if budget.planned_change
+            else "no approved planned change is recorded"
+        )
+        narrative.append(f"{budget_statement}; {change_statement}.")
+
+    if decision.triggered_rules:
+        narrative.append(
+            "Triggered rules: " + ", ".join(decision.triggered_rules) + "."
+        )
+    narrative.append(
+        "FinOps Decision Agent evaluated every rule independently and kept all "
+        f"applicable actions: {action_text}."
+    )
+
+    # Grounded limitations only.
+    if variance is not None and variance.direction == "DECREASE":
+        limitations.append(
+            "Cost decreased for this period; a decrease is not treated as a "
+            "spike by the configured rules."
+        )
+    if budget is not None and budget.planned_change and not budget.change_reference:
+        limitations.append(
+            "The planned change has no change_reference, so its approval cannot "
+            "be evidenced from this input."
+        )
+    if context.errors:
+        limitations.extend(context.errors)
+    limitations.append(
+        "Severity bands are configuration values, not financial forecasts."
+    )
+
+    return Explanation(
+        headline=headline,
+        narrative=narrative,
+        rule_reasons=decision.reasons,
+        evidence=decision.evidence,
+        limitations=limitations,
+        guardrails=guardrails,
+    )
+</file>
+
+<file path="backend/app/services/sample_data.py">
+"""Seeded sample data for AA014.
+
+All values are synthetic and reproducible. They cover the three scenarios
+required by the Product Bible (expected growth, unexplained spike, budget
+breach) plus a simultaneous-findings case and a no-action case.
+
+Cost period for every sample: 2026-11-01 to 2026-11-30 (30 days).
+"""
+
+from __future__ import annotations
+
+from datetime import date
+
+from app.models.catalog import AnomalyRecord, MonthlySpend, ScenarioSummary
+from app.models.cost_event import CostEvent
+
+PERIOD_START = date(2026, 11, 1)
+PERIOD_END = date(2026, 11, 30)
+
+FULL_TAGS = {
+    "environment": "production",
+    "team": "platform-engineering",
+    "cost_center": "CC-101",
+}
+
+
+def _event(
+    *,
+    resource_id: str,
+    resource_name: str,
+    resource_type: str,
+    baseline_cost: float,
+    current_cost: float,
+    budget_threshold: float,
+    owner: str | None,
+    tags: dict[str, str],
+    planned_change: bool = False,
+    change_reference: str | None = None,
+    change_note: str | None = None,
+    subscription_id: str = "sub-aa014-demo",
+) -> CostEvent:
+    return CostEvent(
+        resource_id=resource_id,
+        resource_name=resource_name,
+        resource_type=resource_type,
+        subscription_id=subscription_id,
+        currency="USD",
+        cost_period_start=PERIOD_START,
+        cost_period_end=PERIOD_END,
+        baseline_cost=baseline_cost,
+        current_cost=current_cost,
+        budget_threshold=budget_threshold,
+        owner=owner,
+        tags=tags,
+        planned_change=planned_change,
+        change_reference=change_reference,
+        change_note=change_note,
+    )
+
+
+# --- Scenario A: expected growth -------------------------------------------
+SCENARIO_A = ScenarioSummary(
+    scenario_id="A_EXPECTED_GROWTH",
+    name="Scenario A - Expected growth",
+    description=(
+        "Moderate cost increase (20%) covered by an approved planned change. "
+        "The owner confirms the outcome instead of investigating a spike."
+    ),
+    expected_actions=["OWNER_REVIEW"],
+    event=_event(
+        resource_id="res-prod-api-01",
+        resource_name="prod-api-cluster",
+        resource_type="Compute",
+        baseline_cost=100_000,
+        current_cost=120_000,
+        budget_threshold=200_000,
+        owner="platform-team",
+        tags=dict(FULL_TAGS),
+        planned_change=True,
+        change_reference="CHG-1042",
+        change_note="Approved scale-up of the API cluster for the seasonal peak.",
+    ),
+)
+
+# --- Scenario B: unexplained spike -----------------------------------------
+SCENARIO_B = ScenarioSummary(
+    scenario_id="B_UNEXPLAINED_SPIKE",
+    name="Scenario B - Unexplained spike",
+    description=(
+        "Large cost increase (80%) with no approved planned change. The case "
+        "needs an owned investigation, not only a budget note."
+    ),
+    expected_actions=["INVESTIGATE_SPIKE"],
+    event=_event(
+        resource_id="res-data-lake-07",
+        resource_name="data-lake-storage",
+        resource_type="Storage",
+        baseline_cost=60_000,
+        current_cost=108_000,
+        budget_threshold=200_000,
+        owner="data-platform",
+        tags={
+            "environment": "production",
+            "team": "data-platform",
+            "cost_center": "CC-204",
+        },
+    ),
+)
+
+# --- Scenario C: budget breach ---------------------------------------------
+SCENARIO_C = ScenarioSummary(
+    scenario_id="C_BUDGET_BREACH",
+    name="Scenario C - Budget breach",
+    description=(
+        "Spend crosses the configured budget threshold. Variance is small and "
+        "an approved change is recorded, so the finding is the budget breach."
+    ),
+    expected_actions=["BUDGET_ESCALATION"],
+    event=_event(
+        resource_id="res-batch-etl-03",
+        resource_name="batch-etl-workers",
+        resource_type="Compute",
+        baseline_cost=80_000,
+        current_cost=92_000,
+        budget_threshold=90_000,
+        owner="batch-engineering",
+        tags={
+            "environment": "production",
+            "team": "batch-engineering",
+            "cost_center": "CC-310",
+        },
+        planned_change=True,
+        change_reference="CHG-1055",
+        change_note="Approved extension of the nightly batch window.",
+    ),
+)
+
+# --- Scenario D: simultaneous findings -------------------------------------
+SCENARIO_D = ScenarioSummary(
+    scenario_id="D_SIMULTANEOUS_FINDINGS",
+    name="Scenario D - Missing tags, budget breach and unresolved spike",
+    description=(
+        "One resource has no owner, misses required tags, breaches its budget "
+        "and has a large unexplained increase. Every applicable recommendation "
+        "must be returned."
+    ),
+    expected_actions=["TAGGING_FIX", "BUDGET_ESCALATION", "INVESTIGATE_SPIKE"],
+    event=_event(
+        resource_id="res-legacy-report-02",
+        resource_name="legacy-reporting-vm",
+        resource_type="Compute",
+        baseline_cost=20_000,
+        current_cost=46_000,
+        budget_threshold=30_000,
+        owner=None,
+        tags={"environment": "production"},
+    ),
+)
+
+# --- Scenario E: no action -------------------------------------------------
+SCENARIO_E = ScenarioSummary(
+    scenario_id="E_NO_ACTION",
+    name="Scenario E - No action",
+    description=(
+        "Small variance, complete ownership metadata, spend within budget and "
+        "no findings. The only correct recommendation is NO_ACTION."
+    ),
+    expected_actions=["NO_ACTION"],
+    event=_event(
+        resource_id="res-cache-redis-05",
+        resource_name="session-cache",
+        resource_type="Database",
+        baseline_cost=15_000,
+        current_cost=15_400,
+        budget_threshold=25_000,
+        owner="app-platform",
+        tags={
+            "environment": "production",
+            "team": "app-platform",
+            "cost_center": "CC-118",
+        },
+    ),
+)
+
+# --- Scenario F: moderate unexplained growth -------------------------------
+SCENARIO_F = ScenarioSummary(
+    scenario_id="F_MODERATE_UNEXPLAINED",
+    name="Scenario F - Moderate unexplained growth",
+    description=(
+        "A 37.5% increase without a recorded planned change. The owner must "
+        "confirm whether the movement is understood."
+    ),
+    expected_actions=["OWNER_REVIEW"],
+    event=_event(
+        resource_id="res-ml-train-09",
+        resource_name="ml-training-gpu",
+        resource_type="Compute",
+        baseline_cost=40_000,
+        current_cost=55_000,
+        budget_threshold=100_000,
+        owner="ml-platform",
+        tags={
+            "environment": "staging",
+            "team": "ml-platform",
+            "cost_center": "CC-402",
+        },
+    ),
+)
+
+SCENARIOS: dict[str, ScenarioSummary] = {
+    scenario.scenario_id: scenario
+    for scenario in (
+        SCENARIO_A,
+        SCENARIO_B,
+        SCENARIO_C,
+        SCENARIO_D,
+        SCENARIO_E,
+        SCENARIO_F,
+    )
+}
+
+_HISTORY: dict[str, list[tuple[str, float]]] = {
+    "res-prod-api-01": [
+        ("2026-06", 97_000),
+        ("2026-07", 96_000),
+        ("2026-08", 99_000),
+        ("2026-09", 101_000),
+        ("2026-10", 100_000),
+    ],
+    "res-data-lake-07": [
+        ("2026-06", 62_000),
+        ("2026-07", 59_000),
+        ("2026-08", 61_000),
+        ("2026-09", 60_000),
+        ("2026-10", 60_000),
+    ],
+    "res-batch-etl-03": [
+        ("2026-06", 79_000),
+        ("2026-07", 81_000),
+        ("2026-08", 80_000),
+        ("2026-09", 80_500),
+        ("2026-10", 80_000),
+    ],
+    "res-legacy-report-02": [
+        ("2026-06", 21_000),
+        ("2026-07", 19_500),
+        ("2026-08", 20_000),
+        ("2026-09", 20_500),
+        ("2026-10", 20_000),
+    ],
+    "res-cache-redis-05": [
+        ("2026-06", 15_200),
+        ("2026-07", 14_800),
+        ("2026-08", 15_100),
+        ("2026-09", 14_900),
+        ("2026-10", 15_000),
+    ],
+    "res-ml-train-09": [
+        ("2026-06", 39_000),
+        ("2026-07", 40_500),
+        ("2026-08", 40_000),
+        ("2026-09", 39_500),
+        ("2026-10", 40_000),
+    ],
+}
+
+
+def _anomaly(scenario: ScenarioSummary) -> AnomalyRecord:
+    event = scenario.event
+    return AnomalyRecord(
+        resource_id=event.resource_id,
+        resource_name=event.resource_name,
+        resource_type=event.resource_type,
+        scenario_id=scenario.scenario_id,
+        description=scenario.description,
+        history=[
+            MonthlySpend(month=month, cost=cost)
+            for month, cost in _HISTORY.get(event.resource_id, [])
+        ],
+        event=event,
+        expected_actions=list(scenario.expected_actions),
+    )
+
+
+ANOMALIES: list[AnomalyRecord] = [
+    _anomaly(SCENARIO_A),
+    _anomaly(SCENARIO_B),
+    _anomaly(SCENARIO_C),
+    _anomaly(SCENARIO_D),
+    _anomaly(SCENARIO_E),
+    _anomaly(SCENARIO_F),
+]
+
+
+def get_anomaly(resource_id: str) -> AnomalyRecord | None:
+    for anomaly in ANOMALIES:
+        if anomaly.resource_id == resource_id:
+            return anomaly
+    return None
+
+
+def get_scenario(scenario_id: str) -> ScenarioSummary | None:
+    return SCENARIOS.get(scenario_id)
+</file>
+
+<file path="backend/app/services/stores.py">
+"""In-memory stores for workflows and audit records (MVP only).
+
+Both stores are process-local, thread-safe for simple use, and bounded.
+They are created as module-level singletons and injected where used.
+"""
+
+from __future__ import annotations
+
+import threading
+
+from app.models.audit import AuditRecord
+from app.models.workflow_context import WorkflowContext
+
+
+class WorkflowStore:
+    """Keeps the most recent workflow contexts so the UI can list them."""
+
+    def __init__(self, max_records: int = 100) -> None:
+        self._lock = threading.Lock()
+        self._records: dict[str, WorkflowContext] = {}
+        self._order: list[str] = []
+        self._max_records = max_records
+
+    def save(self, context: WorkflowContext) -> WorkflowContext:
+        with self._lock:
+            if context.workflow_id not in self._records:
+                self._order.append(context.workflow_id)
+            self._records[context.workflow_id] = context
+            while len(self._order) > self._max_records:
+                oldest = self._order.pop(0)
+                self._records.pop(oldest, None)
+        return context
+
+    def get(self, workflow_id: str) -> WorkflowContext | None:
+        with self._lock:
+            return self._records.get(workflow_id)
+
+    def list(self) -> list[WorkflowContext]:
+        with self._lock:
+            return [self._records[key] for key in reversed(self._order)]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._records.clear()
+            self._order.clear()
+
+
+class AuditStore:
+    """In-memory audit trail. Append-only during normal operation."""
+
+    def __init__(self, max_records: int = 200) -> None:
+        self._lock = threading.Lock()
+        self._records: dict[str, AuditRecord] = {}
+        self._order: list[str] = []
+        self._max_records = max_records
+
+    def add(self, record: AuditRecord) -> AuditRecord:
+        with self._lock:
+            self._records[record.audit_id] = record
+            self._order.append(record.audit_id)
+            while len(self._order) > self._max_records:
+                oldest = self._order.pop(0)
+                self._records.pop(oldest, None)
+        return record
+
+    def get(self, audit_id: str) -> AuditRecord | None:
+        with self._lock:
+            return self._records.get(audit_id)
+
+    def list(self) -> list[AuditRecord]:
+        with self._lock:
+            return [self._records[key] for key in reversed(self._order)]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._records.clear()
+            self._order.clear()
+
+
+WORKFLOW_STORE = WorkflowStore()
+AUDIT_STORE = AuditStore()
+</file>
+
+<file path="backend/app/services/workflow_orchestrator.py">
+"""Workflow orchestrator for AA014.
+
+Sequence (Product Bible section 14):
+business input -> context -> Cost Intake Agent -> Variance Agent ->
+Ownership & Tagging Agent -> Budget & Change Agent -> FinOps Decision Agent ->
+explanation -> audit.
+
+The orchestrator owns sequencing and error handling only. Business logic
+stays in the agents.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from time import perf_counter
+
+from app.agents.budget_change_agent import (
+    AGENT_NAME as BUDGET_AGENT,
+    build_change_context,
+    run_budget_change_check,
+)
+from app.agents.cost_intake_agent import AGENT_NAME as INTAKE_AGENT, run_cost_intake
+from app.agents.finops_decision_agent import (
+    AGENT_NAME as DECISION_AGENT,
+    run_finops_decision,
+)
+from app.agents.ownership_tagging_agent import (
+    AGENT_NAME as OWNERSHIP_AGENT,
+    run_ownership_check,
+)
+from app.agents.variance_agent import AGENT_NAME as VARIANCE_AGENT, run_variance_analysis
+from app.config import FinOpsPolicy, get_policy
+from app.models.agent_outputs import ValidationOutput
+from app.models.catalog import WorkflowSummary
+from app.models.cost_event import CostEvent
+from app.models.workflow_context import AgentTrace, WorkflowContext
+from app.services.audit_service import record_audit
+from app.services.context_builder import build_context
+from app.services.explanation_service import build_explanation
+from app.services.sample_data import get_scenario
+from app.services.stores import AUDIT_STORE, WORKFLOW_STORE, AuditStore, WorkflowStore
+
+
+def _append_trace(
+    context: WorkflowContext,
+    *,
+    step: int,
+    agent: str,
+    status: str,
+    summary: str,
+    output: dict | None,
+    started: float,
+) -> None:
+    context.agent_outputs.append(
+        AgentTrace(
+            step=step,
+            agent=agent,
+            status=status,  # type: ignore[arg-type]
+            summary=summary,
+            output=output,
+            duration_ms=round((perf_counter() - started) * 1000, 3),
+        )
+    )
+
+
+def _summary_line(validation: ValidationOutput) -> str:
+    if validation.is_valid:
+        return (
+            f"Input accepted for a {validation.period_days}-day cost period; "
+            "all required fields passed validation."
+        )
+    return f"Input rejected with {len(validation.errors)} validation error(s)."
+
+
+def _finalise(
+    context: WorkflowContext,
+    policy: FinOpsPolicy,
+    workflow_store: WorkflowStore,
+    audit_store: AuditStore,
+) -> WorkflowContext:
+    """Run the decision agent, build the explanation, write the audit record."""
+    started = perf_counter()
+    try:
+        decision = run_finops_decision(context, policy)
+        context.final_recommendation = decision
+        context.errors.extend(
+            reason
+            for reason in decision.reasons
+            if decision.decision_status != "RECOMMENDED"
+            and reason not in context.errors
+        )
+        _append_trace(
+            context,
+            step=len(context.agent_outputs) + 1,
+            agent=DECISION_AGENT,
+            status="COMPLETED",
+            summary=(
+                "Recommendation: " + ", ".join(decision.actions)
+                if decision.actions
+                else f"No recommendation ({decision.decision_status})."
+            ),
+            output=decision.model_dump(mode="json"),
+            started=started,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        context.errors.append(f"FinOps Decision Agent failed: {exc}")
+        _append_trace(
+            context,
+            step=len(context.agent_outputs) + 1,
+            agent=DECISION_AGENT,
+            status="FAILED",
+            summary=str(exc),
+            output=None,
+            started=started,
+        )
+
+    context.explanation = build_explanation(context)
+    context.completed_at = datetime.now(timezone.utc)
+
+    record = record_audit(context, policy, audit_store)
+    context.audit_reference = record.audit_id
+    workflow_store.save(context)
+    return context
+
+
+def run_workflow(
+    event: CostEvent,
+    *,
+    policy: FinOpsPolicy | None = None,
+    scenario_id: str | None = None,
+    workflow_store: WorkflowStore | None = None,
+    audit_store: AuditStore | None = None,
+) -> WorkflowContext:
+    """Execute one complete workflow for a cost event."""
+    policy = policy or get_policy()
+    wf_store = workflow_store or WORKFLOW_STORE
+    aud_store = audit_store or AUDIT_STORE
+    context = build_context(event, scenario_id=scenario_id)
+
+    # Step 1 - Cost Intake Agent
+    started = perf_counter()
+    try:
+        validated_event, validation = run_cost_intake(event, policy)
+        context.validation_result = validation
+        context.validated_event = validated_event
+        _append_trace(
+            context,
+            step=1,
+            agent=INTAKE_AGENT,
+            status="COMPLETED",
+            summary=_summary_line(validation),
+            output=validation.model_dump(mode="json"),
+            started=started,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        context.errors.append(f"Cost Intake Agent failed: {exc}")
+        _append_trace(
+            context,
+            step=1,
+            agent=INTAKE_AGENT,
+            status="FAILED",
+            summary=str(exc),
+            output=None,
+            started=started,
+        )
+
+    if context.validated_event is None or context.validation_result is None:
+        context.status = "INVALID_INPUT"
+        if context.validation_result is not None:
+            context.errors.extend(
+                message
+                for message in context.validation_result.errors
+                if message not in context.errors
+            )
+        return _finalise(context, policy, wf_store, aud_store)
+
+    validated = context.validated_event
+
+    # Step 2 - Variance Agent
+    started = perf_counter()
+    try:
+        context.variance_metrics = run_variance_analysis(validated, policy)
+        variance = context.variance_metrics
+        _append_trace(
+            context,
+            step=2,
+            agent=VARIANCE_AGENT,
+            status="COMPLETED",
+            summary=(
+                f"{variance.direction} of {variance.percentage_variance:+.2f}% "
+                f"({variance.absolute_variance:,.2f} "
+                f"{validated.currency}), severity {variance.severity}."
+            ),
+            output=variance.model_dump(mode="json"),
+            started=started,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        context.errors.append(f"Variance Agent failed: {exc}")
+        _append_trace(
+            context,
+            step=2,
+            agent=VARIANCE_AGENT,
+            status="FAILED",
+            summary=str(exc),
+            output=None,
+            started=started,
+        )
+
+    # Step 3 - Ownership & Tagging Agent
+    started = perf_counter()
+    try:
+        context.ownership_status = run_ownership_check(validated, policy)
+        ownership = context.ownership_status
+        _append_trace(
+            context,
+            step=3,
+            agent=OWNERSHIP_AGENT,
+            status="COMPLETED",
+            summary=(
+                "Ownership and tags complete."
+                if ownership.is_compliant
+                else "Missing metadata: "
+                + (", ".join(ownership.missing_metadata) or "none")
+            ),
+            output=ownership.model_dump(mode="json"),
+            started=started,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        context.errors.append(f"Ownership & Tagging Agent failed: {exc}")
+        _append_trace(
+            context,
+            step=3,
+            agent=OWNERSHIP_AGENT,
+            status="FAILED",
+            summary=str(exc),
+            output=None,
+            started=started,
+        )
+
+    # Step 4 - Budget & Change Agent
+    started = perf_counter()
+    try:
+        context.budget_flags = run_budget_change_check(validated, policy)
+        context.change_context = build_change_context(validated, context.budget_flags)
+        budget = context.budget_flags
+        _append_trace(
+            context,
+            step=4,
+            agent=BUDGET_AGENT,
+            status="COMPLETED",
+            summary=(
+                f"Budget utilisation {budget.budget_utilisation_percent:.2f}%; "
+                + (
+                    f"breach of {budget.budget_excess:,.2f} {validated.currency}"
+                    if budget.budget_breached
+                    else "no breach"
+                )
+                + (
+                    f"; planned change {budget.change_reference or 'without reference'}"
+                    if budget.planned_change
+                    else "; no planned change"
+                )
+            ),
+            output=budget.model_dump(mode="json"),
+            started=started,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        context.errors.append(f"Budget & Change Agent failed: {exc}")
+        _append_trace(
+            context,
+            step=4,
+            agent=BUDGET_AGENT,
+            status="FAILED",
+            summary=str(exc),
+            output=None,
+            started=started,
+        )
+
+    if any(
+        value is None
+        for value in (
+            context.variance_metrics,
+            context.ownership_status,
+            context.budget_flags,
+        )
+    ):
+        context.status = "FAILED"
+        return _finalise(context, policy, wf_store, aud_store)
+
+    context.status = "COMPLETED"
+    return _finalise(context, policy, wf_store, aud_store)
+
+
+def run_scenario(
+    scenario_id: str,
+    *,
+    policy: FinOpsPolicy | None = None,
+    workflow_store: WorkflowStore | None = None,
+    audit_store: AuditStore | None = None,
+) -> WorkflowContext | None:
+    """Run one of the seeded sample scenarios. Returns None if it is unknown."""
+    scenario = get_scenario(scenario_id)
+    if scenario is None:
+        return None
+    return run_workflow(
+        scenario.event,
+        policy=policy,
+        scenario_id=scenario.scenario_id,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+
+
+def summarise(context: WorkflowContext) -> WorkflowSummary:
+    decision = context.final_recommendation
+    return WorkflowSummary(
+        workflow_id=context.workflow_id,
+        scenario_id=context.scenario_id,
+        resource_id=context.cost_event.resource_id,
+        resource_name=context.cost_event.resource_name,
+        status=context.status,
+        decision_status=decision.decision_status if decision else None,
+        actions=decision.actions if decision else [],
+        priority=decision.priority if decision else None,
+        triggered_rules=decision.triggered_rules if decision else [],
+        submitted_at=context.submitted_at,
+        completed_at=context.completed_at,
+        audit_reference=context.audit_reference,
+    )
+</file>
+
+<file path="backend/app/config.py">
+"""Deterministic FinOps policy for AA014.
+
+Every business threshold that the agents use lives here, so that the same
+valid input always produces the same result for the same policy.
+
+The policy can be overridden with environment variables (see
+``load_policy_from_env``).  The Product Bible does not fix numeric bands, so
+the defaults are documented assumptions:
+
+* ``medium_variance_percent = 20`` - a change of 20% to 49.99% is MEDIUM.
+* ``high_variance_percent = 50``  - a change of 50% or more is HIGH.
+* severity is calculated on the *absolute* size of the change, while the
+  ``direction`` of the change is reported separately by the Variance Agent.
+"""
+
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from typing import Mapping
+
+from pydantic import BaseModel, Field, model_validator
+
+ENV_PREFIX = "AA014_"
+
+DEFAULT_REQUIRED_TAGS: tuple[str, ...] = ("environment", "team", "cost_center")
+
+
+class FinOpsPolicy(BaseModel):
+    """Configuration used by the deterministic agents and the decision engine."""
+
+    required_tags: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_REQUIRED_TAGS),
+        description="Tags that a resource must carry for cost allocation.",
+    )
+    medium_variance_percent: float = Field(
+        default=20.0, ge=0, description="Lower bound of the MEDIUM variance band."
+    )
+    high_variance_percent: float = Field(
+        default=50.0, ge=0, description="Lower bound of the HIGH variance band."
+    )
+    max_period_days: int = Field(
+        default=31,
+        ge=1,
+        description="Longest cost period accepted by the Cost Intake Agent.",
+    )
+    allow_automated_resource_shutdown: bool = Field(
+        default=False,
+        description="Guardrail. The MVP never changes or shuts down cloud resources.",
+    )
+
+    @model_validator(mode="after")
+    def _check_bands(self) -> "FinOpsPolicy":
+        if self.high_variance_percent < self.medium_variance_percent:
+            raise ValueError(
+                "high_variance_percent must be greater than or equal to "
+                "medium_variance_percent"
+            )
+        if not self.required_tags:
+            raise ValueError("required_tags must contain at least one tag name")
+        return self
+
+    def severity_for(self, percentage_variance: float) -> str:
+        """Return LOW, MEDIUM or HIGH for a percentage change (absolute size)."""
+        magnitude = abs(percentage_variance)
+        if magnitude >= self.high_variance_percent:
+            return "HIGH"
+        if magnitude >= self.medium_variance_percent:
+            return "MEDIUM"
+        return "LOW"
+
+    def as_report(self) -> dict:
+        """Small dict used in explanations and audit records."""
+        return {
+            "required_tags": list(self.required_tags),
+            "medium_variance_percent": self.medium_variance_percent,
+            "high_variance_percent": self.high_variance_percent,
+            "max_period_days": self.max_period_days,
+            "allow_automated_resource_shutdown": self.allow_automated_resource_shutdown,
+        }
+
+
+def load_policy_from_env(environ: Mapping[str, str] | None = None) -> FinOpsPolicy:
+    """Build a policy from environment variables, falling back to defaults."""
+    env = os.environ if environ is None else environ
+    overrides: dict = {}
+
+    if raw := env.get(f"{ENV_PREFIX}MEDIUM_VARIANCE_PERCENT"):
+        overrides["medium_variance_percent"] = float(raw)
+    if raw := env.get(f"{ENV_PREFIX}HIGH_VARIANCE_PERCENT"):
+        overrides["high_variance_percent"] = float(raw)
+    if raw := env.get(f"{ENV_PREFIX}MAX_PERIOD_DAYS"):
+        overrides["max_period_days"] = int(raw)
+    if raw := env.get(f"{ENV_PREFIX}REQUIRED_TAGS"):
+        overrides["required_tags"] = [
+            tag.strip().lower() for tag in raw.split(",") if tag.strip()
+        ]
+
+    return FinOpsPolicy(**overrides)
+
+
+@lru_cache(maxsize=1)
+def get_policy() -> FinOpsPolicy:
+    """Process-wide policy (read once from the environment)."""
+    return load_policy_from_env()
+</file>
+
+<file path="backend/tests/conftest.py">
+from __future__ import annotations
+
+import sys
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from app.config import FinOpsPolicy
+from app.models.cost_event import CostEvent
+from app.services.stores import AUDIT_STORE, WORKFLOW_STORE
+
+
+def build_event(**overrides) -> CostEvent:
+    """Valid baseline cost event used by the tests."""
+    payload = {
+        "resource_id": "res-test-01",
+        "resource_name": "test-vm",
+        "resource_type": "Compute",
+        "cost_period_start": date(2026, 11, 1),
+        "cost_period_end": date(2026, 11, 30),
+        "baseline_cost": 10_000,
+        "current_cost": 10_200,
+        "budget_threshold": 20_000,
+        "owner": "platform-team",
+        "tags": {
+            "environment": "production",
+            "team": "platform-team",
+            "cost_center": "CC-100",
+        },
+        "planned_change": False,
+    }
+    payload.update(overrides)
+    return CostEvent(**payload)
+
+
+@pytest.fixture(autouse=True)
+def clean_stores():
+    """Keep the in-memory stores isolated between tests."""
+    AUDIT_STORE.clear()
+    WORKFLOW_STORE.clear()
+    yield
+    AUDIT_STORE.clear()
+    WORKFLOW_STORE.clear()
+
+
+@pytest.fixture
+def policy() -> FinOpsPolicy:
+    return FinOpsPolicy()
+
+
+@pytest.fixture
+def make_event():
+    return build_event
+
+
+@pytest.fixture
+def event() -> CostEvent:
+    return build_event()
+
+
+@pytest.fixture
+def client():
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    return TestClient(app)
+</file>
+
+<file path="backend/tests/helpers.py">
+"""Helpers for the AA014 test suite."""
+
+from __future__ import annotations
+
+from app.agents.budget_change_agent import run_budget_change_check
+from app.agents.cost_intake_agent import run_cost_intake
+from app.agents.ownership_tagging_agent import run_ownership_check
+from app.agents.variance_agent import run_variance_analysis
+from app.config import FinOpsPolicy
+from app.models.cost_event import CostEvent
+from app.models.workflow_context import WorkflowContext
+from app.services.context_builder import build_context
+
+
+def make_context(event: CostEvent, policy: FinOpsPolicy) -> WorkflowContext:
+    """Run the four domain agents and return the populated context.
+
+    This avoids running the orchestrator when a test only needs the decision
+    engine inputs.
+    """
+    context = build_context(event)
+    validated_event, validation = run_cost_intake(event, policy)
+    context.validation_result = validation
+    context.validated_event = validated_event
+    if validated_event is not None:
+        context.variance_metrics = run_variance_analysis(validated_event, policy)
+        context.ownership_status = run_ownership_check(validated_event, policy)
+        context.budget_flags = run_budget_change_check(validated_event, policy)
+    return context
+</file>
+
+<file path="backend/tests/test_api.py">
+from datetime import date
+
+from app.services.sample_data import SCENARIO_A
+
+
+def test_health_and_root(client):
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "healthy"
+
+    root = client.get("/")
+    assert root.status_code == 200
+    assert "AA014" in root.json()["service"]
+
+
+def test_policy_endpoint(client):
+    response = client.get("/api/policy")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["high_variance_percent"] == 50.0
+    assert body["required_tags"] == ["environment", "team", "cost_center"]
+
+
+def test_anomaly_catalogue(client):
+    response = client.get("/api/anomalies")
+
+    assert response.status_code == 200
+    anomalies = response.json()
+    assert len(anomalies) == 6
+    first = anomalies[0]
+    assert first["resource_id"] == "res-prod-api-01"
+    assert first["history"]
+    assert first["event"]["current_cost"] == 120000
+
+    missing = client.get("/api/anomalies/does-not-exist")
+    assert missing.status_code == 404
+
+
+def test_scenarios_endpoint(client):
+    response = client.get("/api/scenarios")
+
+    assert response.status_code == 200
+    scenario_ids = [scenario["scenario_id"] for scenario in response.json()]
+    assert "A_EXPECTED_GROWTH" in scenario_ids
+    assert "B_UNEXPLAINED_SPIKE" in scenario_ids
+    assert "C_BUDGET_BREACH" in scenario_ids
+
+
+def test_run_scenario_endpoint(client):
+    response = client.post("/api/scenarios/D_SIMULTANEOUS_FINDINGS/run")
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["status"] == "COMPLETED"
+    assert body["final_recommendation"]["actions"] == [
+        "TAGGING_FIX",
+        "BUDGET_ESCALATION",
+        "INVESTIGATE_SPIKE",
+    ]
+    assert len(body["agent_outputs"]) == 5
+    assert body["audit_reference"].startswith("AUD-WF-")
+    assert body["explanation"]["headline"]
+
+    unknown = client.post("/api/scenarios/NOPE/run")
+    assert unknown.status_code == 404
+
+
+def test_submit_custom_workflow_and_read_it_back(client):
+    payload = SCENARIO_A.event.model_dump(mode="json")
+    payload["resource_id"] = "res-custom-99"
+    payload["baseline_cost"] = 10_000
+    payload["current_cost"] = 26_000
+    payload["budget_threshold"] = 50_000
+    payload["planned_change"] = False
+    payload["change_reference"] = None
+    payload["change_note"] = None
+
+    created = client.post("/api/workflows", json=payload)
+    assert created.status_code == 201
+    body = created.json()
+    workflow_id = body["workflow_id"]
+    assert body["status"] == "COMPLETED"
+    assert body["final_recommendation"]["actions"] == ["INVESTIGATE_SPIKE"]
+
+    fetched = client.get(f"/api/workflows/{workflow_id}")
+    assert fetched.status_code == 200
+    assert fetched.json()["final_recommendation"]["actions"] == ["INVESTIGATE_SPIKE"]
+
+    listed = client.get("/api/workflows")
+    assert listed.status_code == 200
+    assert listed.json()[0]["workflow_id"] == workflow_id
+
+    assert client.get("/api/workflows/WF-UNKNOWN").status_code == 404
+
+
+def test_invalid_input_is_rejected_at_the_api_boundary(client):
+    payload = SCENARIO_A.event.model_dump(mode="json")
+    payload["current_cost"] = -5
+
+    response = client.post("/api/workflows", json=payload)
+    assert response.status_code == 422
+
+
+def test_invalid_cost_period_runs_a_rejected_workflow(client):
+    payload = SCENARIO_A.event.model_dump(mode="json")
+    payload["cost_period_start"] = date(2026, 11, 30).isoformat()
+    payload["cost_period_end"] = date(2026, 11, 1).isoformat()
+
+    response = client.post("/api/workflows", json=payload)
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["status"] == "INVALID_INPUT"
+    assert body["final_recommendation"]["decision_status"] == "INVALID_INPUT"
+    assert body["final_recommendation"]["actions"] == []
+
+
+def test_audit_endpoints(client):
+    created = client.post("/api/scenarios/A_EXPECTED_GROWTH/run").json()
+    audit_reference = created["audit_reference"]
+
+    record = client.get(f"/api/audit/{audit_reference}")
+    assert record.status_code == 200
+    assert record.json()["workflow_id"] == created["workflow_id"]
+
+    listed = client.get("/api/audit")
+    assert listed.status_code == 200
+    assert listed.json()[0]["audit_id"] == audit_reference
+
+    assert client.get("/api/audit/AUD-UNKNOWN").status_code == 404
+
+
+def test_openapi_schema_is_available(client):
+    response = client.get("/openapi.json")
+
+    assert response.status_code == 200
+    paths = response.json()["paths"]
+    assert "/api/workflows" in paths
+    assert "/api/scenarios/{scenario_id}/run" in paths
+</file>
+
+<file path="backend/tests/test_audit.py">
+from app.services.audit_service import build_audit_record
+from app.services.sample_data import SCENARIO_A, SCENARIO_D
+from app.services.stores import AUDIT_STORE, WORKFLOW_STORE
+from app.services.workflow_orchestrator import run_workflow
+
+
+def test_audit_record_has_all_required_fields(policy):
+    context = run_workflow(SCENARIO_D.event, policy=policy)
+    record = AUDIT_STORE.get(context.audit_reference)
+
+    assert record is not None
+    assert record.workflow_id == context.workflow_id
+    assert record.input_reference["cost_event"]["resource_id"] == "res-legacy-report-02"
+    assert len(record.input_hash) == 64
+    assert record.executed_at is not None
+    assert record.agent_sequence == [
+        "Cost Intake Agent",
+        "Variance Agent",
+        "Ownership & Tagging Agent",
+        "Budget & Change Agent",
+        "FinOps Decision Agent",
+    ]
+    assert set(record.agent_outputs) == set(record.agent_sequence)
+    assert record.triggered_rules == [
+        "R01_OWNER_MISSING",
+        "R02_REQUIRED_TAGS_MISSING",
+        "R03_BUDGET_THRESHOLD_BREACH",
+        "R04_LARGE_UNEXPLAINED_VARIANCE",
+    ]
+    assert record.final_actions == [
+        "TAGGING_FIX",
+        "BUDGET_ESCALATION",
+        "INVESTIGATE_SPIKE",
+    ]
+    assert record.explanation_summary
+    assert record.errors == []
+    assert record.fallback_status == "NONE"
+    assert record.status == "COMPLETED"
+    assert record.policy["high_variance_percent"] == 50.0
+
+
+def test_audit_hash_is_stable_and_input_specific(policy):
+    context = run_workflow(SCENARIO_A.event, policy=policy)
+
+    first = build_audit_record(context, policy)
+    second = build_audit_record(context, policy)
+    assert first.input_hash == second.input_hash
+
+    other = run_workflow(SCENARIO_D.event, policy=policy)
+    assert build_audit_record(other, policy).input_hash != first.input_hash
+
+
+def test_audit_store_lists_newest_first(policy):
+    first = run_workflow(SCENARIO_A.event, policy=policy)
+    second = run_workflow(SCENARIO_D.event, policy=policy)
+
+    records = AUDIT_STORE.list()
+    assert [record.workflow_id for record in records] == [
+        second.workflow_id,
+        first.workflow_id,
+    ]
+
+
+def test_audit_store_is_bounded_and_clearable(policy):
+    context = run_workflow(SCENARIO_A.event, policy=policy)
+    assert AUDIT_STORE.get(context.audit_reference) is not None
+
+    AUDIT_STORE.clear()
+    WORKFLOW_STORE.clear()
+
+    assert AUDIT_STORE.list() == []
+    assert WORKFLOW_STORE.list() == []
+</file>
+
+<file path="backend/tests/test_explanation.py">
+from datetime import date
+
+from app.agents.finops_decision_agent import run_finops_decision
+from app.services.explanation_service import build_explanation
+from app.services.sample_data import SCENARIO_B
+from app.services.workflow_orchestrator import run_workflow
+from tests.helpers import make_context
+
+
+def test_explanation_mentions_every_action(policy, make_event):
+    context = make_context(
+        make_event(owner=None, tags={}, current_cost=20_000, budget_threshold=12_000),
+        policy,
+    )
+    context.final_recommendation = run_finops_decision(context, policy)
+    explanation = build_explanation(context)
+
+    assert "TAGGING_FIX" in explanation.headline
+    assert "BUDGET_ESCALATION" in explanation.headline
+    assert "INVESTIGATE_SPIKE" in explanation.headline
+    assert explanation.rule_reasons
+    assert explanation.guardrails
+
+
+def test_explanation_is_grounded_in_agent_outputs(policy):
+    context = run_workflow(SCENARIO_B.event, policy=policy)
+
+    explanation = context.explanation
+    assert explanation is not None
+    variance_text = f"{context.variance_metrics.percentage_variance:+.2f}%"
+    assert any(variance_text in line for line in explanation.narrative)
+    assert any(
+        "Variance Agent" == item.source_agent for item in explanation.evidence
+    )
+    assert "Agents executed: Cost Intake Agent" in " ".join(explanation.narrative)
+
+
+def test_explanation_for_invalid_input(policy, make_event):
+    context = run_workflow(
+        make_event(
+            cost_period_start=date(2026, 11, 30), cost_period_end=date(2026, 11, 1)
+        ),
+        policy=policy,
+    )
+
+    explanation = context.explanation
+    assert explanation is not None
+    assert "rejected" in explanation.headline.lower()
+    assert explanation.narrative
+    assert explanation.evidence == []
+
+
+def test_explanation_records_missing_change_reference(policy, make_event):
+    context = run_workflow(
+        make_event(
+            baseline_cost=10_000,
+            current_cost=13_000,
+            planned_change=True,
+            change_reference=None,
+        ),
+        policy=policy,
+    )
+
+    explanation = context.explanation
+    assert explanation is not None
+    assert any("change_reference" in limitation for limitation in explanation.limitations)
+    assert any(
+        "recorded" in line.lower()
+        for line in explanation.narrative
+    )
+
+
+def test_explanation_has_no_recommendation_without_decision(policy, event):
+    context = make_context(event, policy)
+    explanation = build_explanation(context)
+
+    assert "No recommendation" in explanation.headline
+    assert explanation.evidence == []
+</file>
+
+<file path="backend/tests/test_sample_scenarios.py">
+import pytest
+
+from app.services.sample_data import ANOMALIES, SCENARIOS
+from app.services.workflow_orchestrator import run_scenario
+
+
+@pytest.mark.parametrize("scenario_id", list(SCENARIOS))
+def test_scenario_matches_expected_actions(policy, scenario_id):
+    scenario = SCENARIOS[scenario_id]
+    context = run_scenario(scenario_id, policy=policy)
+
+    assert context is not None
+    assert context.status == "COMPLETED"
+    assert context.final_recommendation is not None
+    assert context.final_recommendation.actions == scenario.expected_actions
+
+
+def test_scenario_a_expected_growth(policy):
+    context = run_scenario("A_EXPECTED_GROWTH", policy=policy)
+
+    assert context is not None
+    assert context.variance_metrics is not None
+    assert context.variance_metrics.severity == "MEDIUM"
+    assert context.budget_flags is not None
+    assert context.budget_flags.planned_change is True
+    assert context.final_recommendation is not None
+    assert context.final_recommendation.actions == ["OWNER_REVIEW"]
+
+
+def test_scenario_b_unexplained_spike(policy):
+    context = run_scenario("B_UNEXPLAINED_SPIKE", policy=policy)
+
+    assert context is not None
+    assert context.variance_metrics is not None
+    assert context.variance_metrics.severity == "HIGH"
+    assert context.budget_flags is not None
+    assert context.budget_flags.planned_change is False
+    assert context.final_recommendation is not None
+    assert context.final_recommendation.actions == ["INVESTIGATE_SPIKE"]
+
+
+def test_scenario_c_budget_breach(policy):
+    context = run_scenario("C_BUDGET_BREACH", policy=policy)
+
+    assert context is not None
+    assert context.budget_flags is not None
+    assert context.budget_flags.budget_breached is True
+    assert context.final_recommendation is not None
+    assert context.final_recommendation.actions == ["BUDGET_ESCALATION"]
+    assert "R03_BUDGET_THRESHOLD_BREACH" in context.final_recommendation.triggered_rules
+
+
+def test_scenario_d_simultaneous_findings(policy):
+    context = run_scenario("D_SIMULTANEOUS_FINDINGS", policy=policy)
+
+    assert context is not None
+    decision = context.final_recommendation
+    assert decision is not None
+    assert decision.actions == [
+        "TAGGING_FIX",
+        "BUDGET_ESCALATION",
+        "INVESTIGATE_SPIKE",
+    ]
+    assert decision.triggered_rules == [
+        "R01_OWNER_MISSING",
+        "R02_REQUIRED_TAGS_MISSING",
+        "R03_BUDGET_THRESHOLD_BREACH",
+        "R04_LARGE_UNEXPLAINED_VARIANCE",
+    ]
+    assert decision.priority == "HIGH"
+
+
+def test_scenario_e_no_action(policy):
+    context = run_scenario("E_NO_ACTION", policy=policy)
+
+    assert context is not None
+    assert context.final_recommendation is not None
+    assert context.final_recommendation.actions == ["NO_ACTION"]
+
+
+def test_every_anomaly_has_history_and_scenario():
+    assert len(ANOMALIES) == len(SCENARIOS)
+    for anomaly in ANOMALIES:
+        assert anomaly.history, anomaly.resource_id
+        assert anomaly.scenario_id in SCENARIOS
+        assert anomaly.expected_actions == SCENARIOS[anomaly.scenario_id].expected_actions
+</file>
+
+<file path="backend/tests/test_workflow_orchestrator.py">
+import app.services.workflow_orchestrator as orchestrator
+from app.services.sample_data import SCENARIO_A, SCENARIO_D
+from app.services.stores import AUDIT_STORE, WORKFLOW_STORE
+from app.services.workflow_orchestrator import (
+    run_scenario,
+    run_workflow,
+    summarise,
+)
+
+
+def test_complete_workflow_runs_all_agents(policy):
+    context = run_workflow(SCENARIO_A.event, policy=policy)
+
+    assert context.status == "COMPLETED"
+    assert context.agent_outputs[0].agent == "Cost Intake Agent"
+    assert [trace.agent for trace in context.agent_outputs] == [
+        "Cost Intake Agent",
+        "Variance Agent",
+        "Ownership & Tagging Agent",
+        "Budget & Change Agent",
+        "FinOps Decision Agent",
+    ]
+    assert [trace.step for trace in context.agent_outputs] == [1, 2, 3, 4, 5]
+    assert all(
+        trace.status == "COMPLETED" for trace in context.agent_outputs
+    )
+    assert context.validated_event is not None
+    assert context.variance_metrics is not None
+    assert context.ownership_status is not None
+    assert context.budget_flags is not None
+    assert context.change_context["change_reference"] == "CHG-1042"
+
+
+def test_workflow_generates_explanation_and_audit(policy):
+    context = run_workflow(SCENARIO_A.event, policy=policy)
+
+    assert context.explanation is not None
+    assert "res-prod-api-01" in context.explanation.headline
+    assert context.explanation.evidence
+    assert context.audit_reference == f"AUD-{context.workflow_id}"
+    assert AUDIT_STORE.get(context.audit_reference) is not None
+    assert WORKFLOW_STORE.get(context.workflow_id) is not None
+    assert context.completed_at is not None
+
+
+def test_invalid_input_stops_after_intake(policy, make_event):
+    context = run_workflow(make_event(baseline_cost=0), policy=policy)
+
+    assert context.status == "INVALID_INPUT"
+    assert len(context.agent_outputs) == 2  # intake + decision agent
+    assert context.agent_outputs[0].status == "COMPLETED"
+    assert context.variance_metrics is None
+    assert context.final_recommendation is not None
+    assert context.final_recommendation.decision_status == "INVALID_INPUT"
+    assert context.audit_reference is not None
+    record = AUDIT_STORE.get(context.audit_reference)
+    assert record is not None
+    assert record.fallback_status == "INPUT_REJECTED"
+
+
+def test_agent_failure_is_recorded(policy, make_event, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated variance failure")
+
+    monkeypatch.setattr(orchestrator, "run_variance_analysis", boom)
+    context = run_workflow(make_event(), policy=policy)
+
+    assert context.status == "FAILED"
+    assert any("Variance Agent failed" in error for error in context.errors)
+    failed = [trace for trace in context.agent_outputs if trace.status == "FAILED"]
+    assert len(failed) == 1
+    assert context.final_recommendation is not None
+    assert context.final_recommendation.decision_status == "INCOMPLETE"
+    record = AUDIT_STORE.get(context.audit_reference)
+    assert record is not None
+    assert record.fallback_status == "AGENT_FAILURE"
+
+
+def test_orchestration_is_deterministic(policy):
+    first = run_workflow(SCENARIO_D.event, policy=policy)
+    second = run_workflow(SCENARIO_D.event, policy=policy)
+
+    assert first.final_recommendation is not None
+    assert second.final_recommendation is not None
+    assert first.final_recommendation.model_dump() == second.final_recommendation.model_dump()
+    assert first.workflow_id != second.workflow_id
+
+
+def test_run_scenario_uses_seeded_data(policy):
+    context = run_scenario("B_UNEXPLAINED_SPIKE", policy=policy)
+
+    assert context is not None
+    assert context.scenario_id == "B_UNEXPLAINED_SPIKE"
+    assert context.final_recommendation is not None
+    assert context.final_recommendation.actions == ["INVESTIGATE_SPIKE"]
+
+
+def test_run_unknown_scenario_returns_none():
+    assert run_scenario("DOES_NOT_EXIST") is None
+
+
+def test_summary_view(policy):
+    context = run_workflow(SCENARIO_D.event, policy=policy)
+    summary = summarise(context)
+
+    assert summary.workflow_id == context.workflow_id
+    assert summary.status == "COMPLETED"
+    assert summary.actions == [
+        "TAGGING_FIX",
+        "BUDGET_ESCALATION",
+        "INVESTIGATE_SPIKE",
+    ]
+    assert summary.audit_reference == context.audit_reference
+</file>
+
+<file path="backend/pytest.ini">
+[pytest]
+testpaths = tests
+pythonpath = .
+addopts = -q
+</file>
+
+<file path="frontend/src/components/AnomalyDetail.tsx">
+import type { AnomalyRecord, VarianceOutput } from "../types";
+import { CostTrend } from "./CostTrend";
+import { Field, SeverityBadge, formatMoney, formatSignedPercent } from "./ui";
+
+interface Props {
+  anomaly: AnomalyRecord;
+  variance: VarianceOutput | null;
+  onRunReview: () => void;
+  busy: boolean;
+}
+
+export function AnomalyDetail({ anomaly, variance, onRunReview, busy }: Props) {
+  const event = anomaly.event;
+  const absolute = event.current_cost - event.baseline_cost;
+  const percentage = (absolute / event.baseline_cost) * 100;
+  const budgetUtilisation =
+    (event.current_cost / event.budget_threshold) * 100;
+
+  return (
+    <section className="card">
+      <div className="card-header">
+        <div>
+          <h2>{event.resource_name}</h2>
+          <p className="muted small">
+            {event.resource_type} · {event.resource_id} · subscription{" "}
+            {event.subscription_id ?? "not recorded"}
+          </p>
+        </div>
+        <div className="card-header-actions">
+          <span className="muted small">
+            {event.cost_period_start} to {event.cost_period_end}
+          </span>
+          <button type="button" className="primary" onClick={onRunReview} disabled={busy}>
+            {busy ? "Running workflow..." : "Run anomaly review"}
+          </button>
+        </div>
+      </div>
+
+      <p className="description">{anomaly.description}</p>
+
+      <div className="kpi-grid">
+        <Field label="Baseline spend" value={formatMoney(event.baseline_cost, event.currency)} />
+        <Field label="Current spend" value={formatMoney(event.current_cost, event.currency)} />
+        <Field
+          label="Variance"
+          value={
+            <span className={absolute >= 0 ? "variance up" : "variance down"}>
+              {formatSignedPercent(percentage)}
+            </span>
+          }
+          hint={formatMoney(absolute, event.currency)}
+        />
+        <Field
+          label="Variance severity"
+          value={variance ? <SeverityBadge severity={variance.severity} /> : "not calculated"}
+          hint={
+            variance
+              ? `bands: MEDIUM >= ${variance.thresholds.medium_variance_percent}%, HIGH >= ${variance.thresholds.high_variance_percent}%`
+              : "run the review to calculate"
+          }
+        />
+        <Field
+          label="Budget"
+          value={formatMoney(event.budget_threshold, event.currency)}
+          hint={`${budgetUtilisation.toFixed(2)}% utilisation`}
+        />
+      </div>
+
+      <h3>Current and historical spending</h3>
+      <CostTrend
+        history={anomaly.history}
+        currentLabel={event.cost_period_start.slice(0, 7)}
+        currentCost={event.current_cost}
+        baselineCost={event.baseline_cost}
+        currency={event.currency}
+      />
+
+      <h3>Variance table</h3>
+      <table className="data-table">
+        <thead>
+          <tr>
+            <th>Month</th>
+            <th>Spend</th>
+            <th>Change from previous month</th>
+          </tr>
+        </thead>
+        <tbody>
+          {anomaly.history.map((month, index) => {
+            const previous = anomaly.history[index - 1];
+            const change = previous
+              ? ((month.cost - previous.cost) / previous.cost) * 100
+              : null;
+            return (
+              <tr key={month.month}>
+                <td>{month.month}</td>
+                <td>{formatMoney(month.cost, event.currency)}</td>
+                <td>{change === null ? "—" : formatSignedPercent(change)}</td>
+              </tr>
+            );
+          })}
+          <tr className="highlight-row">
+            <td>{event.cost_period_start.slice(0, 7)} (current)</td>
+            <td>{formatMoney(event.current_cost, event.currency)}</td>
+            <td>
+              <span className={absolute >= 0 ? "variance up" : "variance down"}>
+                {formatSignedPercent(percentage)} vs baseline
+              </span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+  );
+}
+</file>
+
+<file path="frontend/src/components/AnomalyList.tsx">
+import type { AnomalyRecord, ScenarioSummary } from "../types";
+import { formatMoney, formatSignedPercent } from "./ui";
+
+interface Props {
+  anomalies: AnomalyRecord[];
+  scenarios: ScenarioSummary[];
+  selectedResourceId: string | null;
+  busy: boolean;
+  onSelect: (resourceId: string) => void;
+  onRunScenario: (scenarioId: string) => void;
+}
+
+export function AnomalyList({
+  anomalies,
+  scenarios,
+  selectedResourceId,
+  busy,
+  onSelect,
+  onRunScenario,
+}: Props) {
+  return (
+    <aside className="sidebar">
+      <section className="card">
+        <h2>Cost anomalies</h2>
+        <p className="muted small">Seeded cost snapshots for the review period.</p>
+        <ul className="anomaly-list">
+          {anomalies.map((anomaly) => {
+            const event = anomaly.event;
+            const variance =
+              ((event.current_cost - event.baseline_cost) / event.baseline_cost) *
+              100;
+            const direction = variance >= 0 ? "up" : "down";
+            return (
+              <li key={anomaly.resource_id}>
+                <button
+                  type="button"
+                  className={`anomaly-item ${
+                    selectedResourceId === anomaly.resource_id ? "selected" : ""
+                  }`}
+                  onClick={() => onSelect(anomaly.resource_id)}
+                >
+                  <span className="anomaly-name">{anomaly.resource_name}</span>
+                  <span className="muted small">
+                    {anomaly.resource_type} · {anomaly.resource_id}
+                  </span>
+                  <span className="anomaly-numbers">
+                    <span>{formatMoney(event.current_cost, event.currency)}</span>
+                    <span className={`variance ${direction}`}>
+                      {formatSignedPercent(variance)}
+                    </span>
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      </section>
+
+      <section className="card">
+        <h2>Sample scenarios</h2>
+        <p className="muted small">
+          Each scenario runs the full workflow with seeded input.
+        </p>
+        <ul className="scenario-list">
+          {scenarios.map((scenario) => (
+            <li key={scenario.scenario_id}>
+              <button
+                type="button"
+                className="scenario-button"
+                disabled={busy}
+                onClick={() => onRunScenario(scenario.scenario_id)}
+                title={scenario.description}
+              >
+                {scenario.name}
+              </button>
+            </li>
+          ))}
+        </ul>
+      </section>
+    </aside>
+  );
+}
+</file>
+
+<file path="frontend/src/components/AuditTrail.tsx">
+import type { AuditRecord } from "../types";
+import { formatDateTime } from "./ui";
+
+interface Props {
+  records: AuditRecord[];
+  selectedAuditId: string | null;
+  onSelect: (auditId: string) => void;
+}
+
+export function AuditTrail({ records, selectedAuditId, onSelect }: Props) {
+  return (
+    <section className="card">
+      <h2>Audit trail</h2>
+      <p className="muted small">
+        In-memory audit records, newest first. Each run stores the input, agent
+        sequence, outputs, rules and the final recommendation.
+      </p>
+      {records.length === 0 ? (
+        <p className="muted small">No audit records yet. Run a review.</p>
+      ) : (
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Audit ID</th>
+              <th>Executed</th>
+              <th>Actions</th>
+              <th>Rules</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {records.map((record) => (
+              <tr
+                key={record.audit_id}
+                className={record.audit_id === selectedAuditId ? "highlight-row" : ""}
+                onClick={() => onSelect(record.audit_id)}
+              >
+                <td>
+                  <code>{record.audit_id}</code>
+                  <div className="muted small">{record.scenario_id ?? "custom input"}</div>
+                </td>
+                <td>{formatDateTime(record.executed_at)}</td>
+                <td>{record.final_actions.join(", ") || "none"}</td>
+                <td className="small">{record.triggered_rules.join(", ") || "none"}</td>
+                <td>
+                  <span
+                    className={
+                      record.fallback_status === "NONE"
+                        ? "badge tag-ok"
+                        : "badge tag-missing"
+                    }
+                  >
+                    {record.status}
+                  </span>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </section>
+  );
+}
+</file>
+
+<file path="frontend/src/components/BudgetPanel.tsx">
+import type { BudgetChangeOutput, CostEvent } from "../types";
+import { formatMoney, formatSignedPercent } from "./ui";
+
+interface Props {
+  event: CostEvent;
+  budget: BudgetChangeOutput | null;
+}
+
+export function BudgetPanel({ event, budget }: Props) {
+  const threshold = budget?.budget_threshold ?? event.budget_threshold;
+  const current = budget?.current_cost ?? event.current_cost;
+  const utilisation = budget?.budget_utilisation_percent ?? (current / threshold) * 100;
+  const breached = budget?.budget_breached ?? current > threshold;
+  const excess = budget?.budget_excess ?? Math.max(current - threshold, 0);
+  const plannedChange = budget?.planned_change ?? event.planned_change;
+
+  return (
+    <section className="card">
+      <h2>Budget and planned change</h2>
+      <p className="muted small">
+        {budget
+          ? "Result of the Budget & Change Agent."
+          : "Recorded values. Run the review to verify them."}
+      </p>
+
+      <div className="progress">
+        <div
+          className={`progress-fill ${breached ? "over" : ""}`}
+          style={{ width: `${Math.min(utilisation, 100)}%` }}
+        />
+      </div>
+      <div className="progress-caption">
+        <span>
+          {formatMoney(current, event.currency)} of{" "}
+          {formatMoney(threshold, event.currency)} ({utilisation.toFixed(2)}%)
+        </span>
+        <span className={breached ? "variance up" : "muted"}>
+          {breached
+            ? `over budget by ${formatMoney(excess, event.currency)}`
+            : "within budget"}
+        </span>
+      </div>
+
+      <dl className="definition-list">
+        <div>
+          <dt>Planned change</dt>
+          <dd>
+            <span className={plannedChange ? "badge tag-ok" : "badge neutral"}>
+              {plannedChange ? "approved change recorded" : "none recorded"}
+            </span>
+          </dd>
+        </div>
+        <div>
+          <dt>Change reference</dt>
+          <dd>{budget?.change_reference ?? event.change_reference ?? "—"}</dd>
+        </div>
+        <div>
+          <dt>Change note</dt>
+          <dd>{budget?.change_note ?? event.change_note ?? "—"}</dd>
+        </div>
+        <div>
+          <dt>Variance versus baseline</dt>
+          <dd>
+            {formatSignedPercent(
+              ((current - event.baseline_cost) / event.baseline_cost) * 100,
+            )}
+          </dd>
+        </div>
+      </dl>
+    </section>
+  );
+}
+</file>
+
+<file path="frontend/src/components/CostTrend.tsx">
+import type { MonthlySpend } from "../types";
+import { formatMoney } from "./ui";
+
+interface Props {
+  history: MonthlySpend[];
+  currentLabel: string;
+  currentCost: number;
+  baselineCost: number;
+  currency: string;
+}
+
+export function CostTrend({
+  history,
+  currentLabel,
+  currentCost,
+  baselineCost,
+  currency,
+}: Props) {
+  const points = [
+    ...history.map((item) => ({ label: item.month, cost: item.cost, current: false })),
+    { label: currentLabel, cost: currentCost, current: true },
+  ];
+  const max = Math.max(...points.map((point) => point.cost), baselineCost, 1);
+
+  return (
+    <div className="trend">
+      <div className="trend-baseline" style={{ bottom: `${(baselineCost / max) * 100}%` }}>
+        <span>baseline {formatMoney(baselineCost, currency)}</span>
+      </div>
+      <div className="trend-bars">
+        {points.map((point) => (
+          <div className="trend-column" key={`${point.label}-${point.current}`}>
+            <div className="trend-value">
+              {formatMoney(point.cost, currency)}
+            </div>
+            <div
+              className={`trend-bar ${point.current ? "current" : ""}`}
+              style={{ height: `${Math.max((point.cost / max) * 100, 2)}%` }}
+              title={`${point.label}: ${formatMoney(point.cost, currency)}`}
+            />
+            <div className="trend-label">
+              {point.label}
+              {point.current ? " (current)" : ""}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+</file>
+
+<file path="frontend/src/components/EventForm.tsx">
+import { useState } from "react";
+
+import type { CostEvent } from "../types";
+
+interface Props {
+  busy: boolean;
+  onSubmit: (event: CostEvent) => Promise<void>;
+}
+
+interface FormState {
+  resource_id: string;
+  resource_name: string;
+  resource_type: string;
+  cost_period_start: string;
+  cost_period_end: string;
+  baseline_cost: string;
+  current_cost: string;
+  budget_threshold: string;
+  owner: string;
+  environment: string;
+  team: string;
+  cost_center: string;
+  planned_change: boolean;
+  change_reference: string;
+  change_note: string;
+}
+
+const INITIAL: FormState = {
+  resource_id: "res-custom-01",
+  resource_name: "custom-service",
+  resource_type: "Compute",
+  cost_period_start: "2026-11-01",
+  cost_period_end: "2026-11-30",
+  baseline_cost: "10000",
+  current_cost: "18000",
+  budget_threshold: "15000",
+  owner: "",
+  environment: "production",
+  team: "",
+  cost_center: "",
+  planned_change: false,
+  change_reference: "",
+  change_note: "",
+};
+
+export function EventForm({ busy, onSubmit }: Props) {
+  const [form, setForm] = useState<FormState>(INITIAL);
+  const [error, setError] = useState<string | null>(null);
+
+  const update = (key: keyof FormState, value: string | boolean) => {
+    setForm((current) => ({ ...current, [key]: value }));
+  };
+
+  const submit = async (submitEvent: React.FormEvent) => {
+    submitEvent.preventDefault();
+    setError(null);
+
+    const tags: Record<string, string> = {};
+    for (const key of ["environment", "team", "cost_center"] as const) {
+      if (form[key].trim()) {
+        tags[key] = form[key].trim();
+      }
+    }
+
+    const payload: CostEvent = {
+      resource_id: form.resource_id,
+      resource_name: form.resource_name,
+      resource_type: form.resource_type,
+      subscription_id: "sub-custom",
+      currency: "USD",
+      cost_period_start: form.cost_period_start,
+      cost_period_end: form.cost_period_end,
+      baseline_cost: Number(form.baseline_cost),
+      current_cost: Number(form.current_cost),
+      budget_threshold: Number(form.budget_threshold),
+      owner: form.owner.trim() ? form.owner.trim() : null,
+      tags,
+      planned_change: form.planned_change,
+      change_reference: form.change_reference.trim()
+        ? form.change_reference.trim()
+        : null,
+      change_note: form.change_note.trim() ? form.change_note.trim() : null,
+    };
+
+    try {
+      await onSubmit(payload);
+    } catch (submitError) {
+      setError(
+        submitError instanceof Error ? submitError.message : "Submission failed",
+      );
+    }
+  };
+
+  return (
+    <section className="card">
+      <h2>Submit a cost event</h2>
+      <p className="muted small">
+        The workflow validates the input. Missing owner or tags are business
+        findings, not validation errors.
+      </p>
+      <form className="event-form" onSubmit={submit}>
+        <label>
+          Resource ID
+          <input
+            value={form.resource_id}
+            onChange={(event) => update("resource_id", event.target.value)}
+            required
+          />
+        </label>
+        <label>
+          Resource name
+          <input
+            value={form.resource_name}
+            onChange={(event) => update("resource_name", event.target.value)}
+            required
+          />
+        </label>
+        <label>
+          Resource type
+          <input
+            value={form.resource_type}
+            onChange={(event) => update("resource_type", event.target.value)}
+            required
+          />
+        </label>
+        <label>
+          Period start
+          <input
+            type="date"
+            value={form.cost_period_start}
+            onChange={(event) => update("cost_period_start", event.target.value)}
+            required
+          />
+        </label>
+        <label>
+          Period end
+          <input
+            type="date"
+            value={form.cost_period_end}
+            onChange={(event) => update("cost_period_end", event.target.value)}
+            required
+          />
+        </label>
+        <label>
+          Baseline cost
+          <input
+            type="number"
+            min="0"
+            step="0.01"
+            value={form.baseline_cost}
+            onChange={(event) => update("baseline_cost", event.target.value)}
+            required
+          />
+        </label>
+        <label>
+          Current cost
+          <input
+            type="number"
+            min="0"
+            step="0.01"
+            value={form.current_cost}
+            onChange={(event) => update("current_cost", event.target.value)}
+            required
+          />
+        </label>
+        <label>
+          Budget threshold
+          <input
+            type="number"
+            min="0.01"
+            step="0.01"
+            value={form.budget_threshold}
+            onChange={(event) => update("budget_threshold", event.target.value)}
+            required
+          />
+        </label>
+        <label>
+          Owner
+          <input
+            value={form.owner}
+            placeholder="leave empty to test TAGGING_FIX"
+            onChange={(event) => update("owner", event.target.value)}
+          />
+        </label>
+        <label>
+          Tag: environment
+          <input
+            value={form.environment}
+            onChange={(event) => update("environment", event.target.value)}
+          />
+        </label>
+        <label>
+          Tag: team
+          <input
+            value={form.team}
+            onChange={(event) => update("team", event.target.value)}
+          />
+        </label>
+        <label>
+          Tag: cost_center
+          <input
+            value={form.cost_center}
+            onChange={(event) => update("cost_center", event.target.value)}
+          />
+        </label>
+        <label>
+          Change reference
+          <input
+            value={form.change_reference}
+            placeholder="CHG-1234"
+            onChange={(event) => update("change_reference", event.target.value)}
+          />
+        </label>
+        <label className="checkbox">
+          <input
+            type="checkbox"
+            checked={form.planned_change}
+            onChange={(event) => update("planned_change", event.target.checked)}
+          />
+          Approved planned change
+        </label>
+        <label className="full">
+          Change note
+          <input
+            value={form.change_note}
+            onChange={(event) => update("change_note", event.target.value)}
+          />
+        </label>
+        <div className="form-actions">
+          <button type="submit" className="primary" disabled={busy}>
+            {busy ? "Running workflow..." : "Submit and run review"}
+          </button>
+        </div>
+        {error ? <p className="note warning full">{error}</p> : null}
+      </form>
+    </section>
+  );
+}
+</file>
+
+<file path="frontend/src/components/OwnershipPanel.tsx">
+import type { CostEvent, FinOpsPolicy, OwnershipOutput } from "../types";
+
+interface Props {
+  event: CostEvent;
+  ownership: OwnershipOutput | null;
+  policy: FinOpsPolicy | null;
+}
+
+export function OwnershipPanel({ event, ownership, policy }: Props) {
+  const requiredTags = ownership?.required_tags ?? policy?.required_tags ?? [];
+  const missingTags = ownership
+    ? ownership.missing_tags
+    : requiredTags.filter((tag) => !event.tags[tag]);
+  const ownerName = ownership ? ownership.owner : event.owner;
+
+  return (
+    <section className="card">
+      <h2>Ownership and tagging</h2>
+      <p className="muted small">
+        {ownership
+          ? "Result of the Ownership & Tagging Agent."
+          : "Recorded metadata. Run the review to verify it."}
+      </p>
+
+      <div className="kpi-grid compact">
+        <div className="field">
+          <span className="field-label">Owner</span>
+          <span className={ownerName ? "field-value" : "field-value missing"}>
+            {ownerName ?? "missing"}
+          </span>
+        </div>
+        <div className="field">
+          <span className="field-label">Required tags</span>
+          <span className={missingTags.length === 0 ? "field-value" : "field-value missing"}>
+            {missingTags.length === 0
+              ? "complete"
+              : `${missingTags.length} missing`}
+          </span>
+        </div>
+      </div>
+
+      <table className="data-table">
+        <thead>
+          <tr>
+            <th>Required tag</th>
+            <th>Value</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          {requiredTags.map((tag) => {
+            const value = event.tags[tag];
+            return (
+              <tr key={tag}>
+                <td>{tag}</td>
+                <td>{value ?? "—"}</td>
+                <td>
+                  <span className={value ? "badge tag-ok" : "badge tag-missing"}>
+                    {value ? "present" : "missing"}
+                  </span>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+
+      {ownership && !ownership.is_compliant ? (
+        <p className="note warning">
+          Cost-allocation gaps: {ownership.missing_metadata.join(", ")}.
+        </p>
+      ) : null}
+    </section>
+  );
+}
+</file>
+
+<file path="frontend/src/components/ReviewResult.tsx">
+import type { WorkflowContext } from "../types";
+import {
+  ActionChip,
+  SeverityBadge,
+  formatDateTime,
+  formatMoney,
+} from "./ui";
+
+interface Props {
+  workflow: WorkflowContext;
+  onSelectAudit: (auditId: string) => void;
+}
+
+export function ReviewResult({ workflow, onSelectAudit }: Props) {
+  const decision = workflow.final_recommendation;
+  const explanation = workflow.explanation;
+  const currency = workflow.cost_event.currency;
+
+  return (
+    <>
+      <section className="card decision">
+        <div className="card-header">
+          <div>
+            <h2>FinOps recommendation</h2>
+            <p className="muted small">
+              Workflow {workflow.workflow_id}
+              {workflow.scenario_id ? ` · ${workflow.scenario_id}` : ""} ·{" "}
+              {workflow.status}
+            </p>
+          </div>
+          {decision ? (
+            <div className="decision-meta">
+              <span className="muted small">Review priority</span>
+              <SeverityBadge severity={decision.priority} />
+              <span className="muted small">Score {decision.score}</span>
+            </div>
+          ) : null}
+        </div>
+
+        {decision === null ? (
+          <p className="note warning">No decision output was produced.</p>
+        ) : (
+          <>
+            <div className="action-row">
+              {decision.actions.length === 0 ? (
+                <span className="note warning">
+                  No recommendation ({decision.decision_status}).
+                </span>
+              ) : (
+                decision.actions.map((action) => (
+                  <ActionChip key={action} action={action} />
+                ))
+              )}
+            </div>
+            {!decision.is_actionable ? (
+              <p className="note warning">
+                The decision engine did not produce an actionable recommendation.
+                See the errors and validation result below.
+              </p>
+            ) : null}
+
+            <h3>Triggered rules</h3>
+            <ul className="rule-list">
+              {decision.rule_evaluations
+                .filter((rule) => rule.triggered)
+                .map((rule) => (
+                  <li key={rule.rule_id} className="rule triggered">
+                    <div className="rule-head">
+                      <code>{rule.rule_id}</code>
+                      <ActionChip action={rule.action} />
+                    </div>
+                    <p className="small muted">{rule.description}</p>
+                    <p>{rule.reason}</p>
+                  </li>
+                ))}
+              {decision.rule_evaluations.filter((rule) => rule.triggered).length ===
+              0 ? (
+                <li className="muted small">No rule was triggered.</li>
+              ) : null}
+            </ul>
+
+            <h3>All evaluated rules (no rule suppresses another)</h3>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Rule</th>
+                  <th>Action</th>
+                  <th>Result</th>
+                </tr>
+              </thead>
+              <tbody>
+                {decision.rule_evaluations.map((rule) => (
+                  <tr key={rule.rule_id}>
+                    <td>
+                      <code>{rule.rule_id}</code>
+                      <div className="muted small">{rule.description}</div>
+                    </td>
+                    <td>{rule.action}</td>
+                    <td>
+                      <span className={rule.triggered ? "badge tag-missing" : "badge neutral"}>
+                        {rule.triggered ? "triggered" : "not triggered"}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </>
+        )}
+      </section>
+
+      {explanation ? (
+        <section className="card">
+          <h2>Explanation</h2>
+          <p className="headline">{explanation.headline}</p>
+          <ul className="narrative">
+            {explanation.narrative.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+
+          <h3>Supporting evidence</h3>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Agent</th>
+                <th>Metric</th>
+                <th>Value</th>
+                <th>Detail</th>
+              </tr>
+            </thead>
+            <tbody>
+              {explanation.evidence.map((item) => (
+                <tr key={`${item.source_agent}-${item.metric}`}>
+                  <td>{item.source_agent}</td>
+                  <td>{item.metric}</td>
+                  <td>
+                    <strong>{item.value}</strong>
+                  </td>
+                  <td className="muted small">{item.detail}</td>
+                </tr>
+              ))}
+              {explanation.evidence.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="muted small">
+                    No evidence was produced for this workflow.
+                  </td>
+                </tr>
+              ) : null}
+            </tbody>
+          </table>
+
+          {explanation.limitations.length > 0 ? (
+            <>
+              <h3>Limitations and missing data</h3>
+              <ul className="narrative limitations">
+                {explanation.limitations.map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+            </>
+          ) : null}
+
+          <h3>Guardrails</h3>
+          <ul className="narrative guardrails">
+            {explanation.guardrails.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
+      <section className="card">
+        <h2>Agent execution trace</h2>
+        <ol className="trace">
+          {workflow.agent_outputs.map((trace) => (
+            <li key={`${trace.step}-${trace.agent}`} className="trace-item">
+              <div className="trace-head">
+                <span className="trace-step">{trace.step}</span>
+                <strong>{trace.agent}</strong>
+                <span className={`badge trace-${trace.status.toLowerCase()}`}>
+                  {trace.status}
+                </span>
+                <span className="muted small">{trace.duration_ms.toFixed(2)} ms</span>
+              </div>
+              <p className="small">{trace.summary}</p>
+            </li>
+          ))}
+        </ol>
+      </section>
+
+      <section className="card">
+        <h2>Audit</h2>
+        {workflow.audit_reference ? (
+          <button
+            type="button"
+            className="link-button"
+            onClick={() => onSelectAudit(workflow.audit_reference as string)}
+          >
+            Open audit record {workflow.audit_reference}
+          </button>
+        ) : (
+          <p className="muted small">No audit reference.</p>
+        )}
+        <dl className="definition-list">
+          <div>
+            <dt>Workflow ID</dt>
+            <dd>
+              <code>{workflow.workflow_id}</code>
+            </dd>
+          </div>
+          <div>
+            <dt>Submitted</dt>
+            <dd>{formatDateTime(workflow.submitted_at)}</dd>
+          </div>
+          <div>
+            <dt>Completed</dt>
+            <dd>
+              {workflow.completed_at ? formatDateTime(workflow.completed_at) : "—"}
+            </dd>
+          </div>
+          <div>
+            <dt>Agents executed</dt>
+            <dd>{workflow.agent_outputs.map((trace) => trace.agent).join(" → ")}</dd>
+          </div>
+          <div>
+            <dt>Audit reference</dt>
+            <dd className="small">
+              <code>{workflow.audit_reference ?? "not recorded"}</code>
+            </dd>
+          </div>
+          <div>
+            <dt>Errors</dt>
+            <dd>
+              {workflow.errors.length === 0
+                ? "none"
+                : workflow.errors.join(" | ")}
+            </dd>
+          </div>
+        </dl>
+        <p className="muted small">
+          Reviewed spend: {formatMoney(workflow.cost_event.current_cost, currency)}.
+          Audit records are stored in memory for this MVP.
+        </p>
+      </section>
+    </>
+  );
+}
+</file>
+
+<file path="frontend/src/components/ui.tsx">
+import type { ActionType, Severity } from "../types";
+
+export const ACTION_LABELS: Record<ActionType, string> = {
+  TAGGING_FIX: "Tagging fix",
+  BUDGET_ESCALATION: "Budget escalation",
+  INVESTIGATE_SPIKE: "Investigate spike",
+  OWNER_REVIEW: "Owner review",
+  NO_ACTION: "No action",
+};
+
+export function formatMoney(value: number, currency = "USD"): string {
+  return `${value.toLocaleString("en-US", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  })} ${currency}`;
+}
+
+export function formatSignedPercent(value: number): string {
+  return `${value > 0 ? "+" : ""}${value.toFixed(2)}%`;
+}
+
+export function formatDateTime(iso: string): string {
+  return new Date(iso).toLocaleString("en-GB", {
+    dateStyle: "medium",
+    timeStyle: "medium",
+  });
+}
+
+export function actionClass(action: ActionType): string {
+  return `chip action-${action.toLowerCase().replace(/_/g, "-")}`;
+}
+
+export function ActionChip({ action }: { action: ActionType }) {
+  return <span className={actionClass(action)}>{ACTION_LABELS[action]}</span>;
+}
+
+export function SeverityBadge({ severity }: { severity: Severity }) {
+  return (
+    <span className={`badge severity-${severity.toLowerCase()}`}>{severity}</span>
+  );
+}
+
+export function Field({
+  label,
+  value,
+  hint,
+}: {
+  label: string;
+  value: React.ReactNode;
+  hint?: string;
+}) {
+  return (
+    <div className="field">
+      <span className="field-label">{label}</span>
+      <span className="field-value">{value}</span>
+      {hint ? <span className="field-hint">{hint}</span> : null}
+    </div>
+  );
+}
+</file>
+
+<file path="frontend/src/api.ts">
+import type {
+  AnomalyRecord,
+  AuditRecord,
+  CostEvent,
+  FinOpsPolicy,
+  ScenarioSummary,
+  WorkflowContext,
+} from "./types";
+
+const BASE = "/api";
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${BASE}${path}`, {
+    headers: { "Content-Type": "application/json" },
+    ...init,
+  });
+
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`;
+    try {
+      const body = (await response.json()) as { detail?: unknown };
+      if (body.detail) {
+        detail =
+          typeof body.detail === "string"
+            ? body.detail
+            : JSON.stringify(body.detail);
+      }
+    } catch {
+      /* keep the status text */
+    }
+    throw new Error(detail);
+  }
+
+  return (await response.json()) as T;
+}
+
+export const api = {
+  policy: () => request<FinOpsPolicy>("/policy"),
+  anomalies: () => request<AnomalyRecord[]>("/anomalies"),
+  scenarios: () => request<ScenarioSummary[]>("/scenarios"),
+  runScenario: (scenarioId: string) =>
+    request<WorkflowContext>(`/scenarios/${scenarioId}/run`, { method: "POST" }),
+  submitWorkflow: (event: CostEvent) =>
+    request<WorkflowContext>("/workflows", {
+      method: "POST",
+      body: JSON.stringify(event),
+    }),
+  workflows: () => request<WorkflowContext[]>("/workflows"),
+  workflow: (workflowId: string) => request<WorkflowContext>(`/workflows/${workflowId}`),
+  auditRecords: () => request<AuditRecord[]>("/audit"),
+  auditRecord: (auditId: string) => request<AuditRecord>(`/audit/${auditId}`),
+};
+</file>
+
+<file path="frontend/src/App.tsx">
+import { useCallback, useEffect, useState } from "react";
+
+import { api } from "./api";
+import { AnomalyDetail } from "./components/AnomalyDetail";
+import { AnomalyList } from "./components/AnomalyList";
+import { AuditTrail } from "./components/AuditTrail";
+import { BudgetPanel } from "./components/BudgetPanel";
+import { EventForm } from "./components/EventForm";
+import { OwnershipPanel } from "./components/OwnershipPanel";
+import { ReviewResult } from "./components/ReviewResult";
+import type {
+  AnomalyRecord,
+  AuditRecord,
+  CostEvent,
+  FinOpsPolicy,
+  ScenarioSummary,
+  WorkflowContext,
+} from "./types";
+
+export default function App() {
+  const [anomalies, setAnomalies] = useState<AnomalyRecord[]>([]);
+  const [scenarios, setScenarios] = useState<ScenarioSummary[]>([]);
+  const [policy, setPolicy] = useState<FinOpsPolicy | null>(null);
+  const [auditRecords, setAuditRecords] = useState<AuditRecord[]>([]);
+  const [selectedResourceId, setSelectedResourceId] = useState<string | null>(null);
+  const [workflow, setWorkflow] = useState<WorkflowContext | null>(null);
+  const [selectedAuditId, setSelectedAuditId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [online, setOnline] = useState<boolean | null>(null);
+
+  const refreshAudit = useCallback(async () => {
+    try {
+      setAuditRecords(await api.auditRecords());
+    } catch {
+      /* the main error banner already reports API problems */
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [anomalyList, scenarioList, policyValue] = await Promise.all([
+          api.anomalies(),
+          api.scenarios(),
+          api.policy(),
+        ]);
+        if (cancelled) {
+          return;
+        }
+        setAnomalies(anomalyList);
+        setScenarios(scenarioList);
+        setPolicy(policyValue);
+        setSelectedResourceId(anomalyList[0]?.resource_id ?? null);
+        setOnline(true);
+      } catch (loadError) {
+        if (!cancelled) {
+          setOnline(false);
+          setError(
+            loadError instanceof Error
+              ? `Cannot reach the API: ${loadError.message}`
+              : "Cannot reach the API.",
+          );
+        }
+      }
+      await refreshAudit();
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshAudit]);
+
+  const selectedAnomaly =
+    anomalies.find((anomaly) => anomaly.resource_id === selectedResourceId) ?? null;
+
+  const selectAnomaly = (resourceId: string) => {
+    setSelectedResourceId(resourceId);
+    setWorkflow(null);
+    setSelectedAuditId(null);
+    setError(null);
+  };
+
+  const runSelectedReview = async () => {
+    if (!selectedAnomaly) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const result = selectedAnomaly.scenario_id
+        ? await api.runScenario(selectedAnomaly.scenario_id)
+        : await api.submitWorkflow(selectedAnomaly.event);
+      setWorkflow(result);
+      await refreshAudit();
+    } catch (runError) {
+      setError(runError instanceof Error ? runError.message : "Workflow failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runScenario = async (scenarioId: string) => {
+    const scenario = scenarios.find((item) => item.scenario_id === scenarioId);
+    if (scenario) {
+      setSelectedResourceId(scenario.event.resource_id);
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await api.runScenario(scenarioId);
+      setWorkflow(result);
+      await refreshAudit();
+    } catch (runError) {
+      setError(runError instanceof Error ? runError.message : "Workflow failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitCustomEvent = async (event: CostEvent) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await api.submitWorkflow(event);
+      setWorkflow(result);
+      setSelectedResourceId(null);
+      await refreshAudit();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // The ownership and budget panels show the selected anomaly, or the last
+  // custom submission when no anomaly is selected.
+  const shownEvent = selectedAnomaly?.event ?? workflow?.cost_event ?? null;
+
+  return (
+    <div className="app">
+      <header className="app-header">
+        <div>
+          <h1>AA014 · Cloud Cost Anomaly Review</h1>
+          <p className="muted small">
+            Deterministic FinOps review: intake, variance, ownership, budget and
+            change, then a recommendation with evidence and audit.
+          </p>
+        </div>
+        <div className="header-meta">
+          <span className={`status-dot ${online ? "online" : "offline"}`} />
+          <span className="muted small">
+            {online === null ? "checking API" : online ? "API connected" : "API offline"}
+          </span>
+          {policy ? (
+            <span className="muted small">
+              · bands MEDIUM ≥ {policy.medium_variance_percent}% / HIGH ≥{" "}
+              {policy.high_variance_percent}%
+            </span>
+          ) : null}
+        </div>
+      </header>
+
+      {error ? <div className="banner error">{error}</div> : null}
+
+      <main className="layout">
+        <AnomalyList
+          anomalies={anomalies}
+          scenarios={scenarios}
+          selectedResourceId={selectedResourceId}
+          busy={busy}
+          onSelect={selectAnomaly}
+          onRunScenario={runScenario}
+        />
+
+        <div className="content">
+          {selectedAnomaly ? (
+            <AnomalyDetail
+              anomaly={selectedAnomaly}
+              variance={workflow?.variance_metrics ?? null}
+              onRunReview={runSelectedReview}
+              busy={busy}
+            />
+          ) : workflow ? (
+            <section className="card">
+              <h2>Custom submission: {workflow.cost_event.resource_name}</h2>
+              <p className="muted small">
+                {workflow.cost_event.resource_id} ·{" "}
+                {workflow.cost_event.cost_period_start} to{" "}
+                {workflow.cost_event.cost_period_end} · current spend{" "}
+                {workflow.cost_event.current_cost.toLocaleString("en-US")}{" "}
+                {workflow.cost_event.currency}
+              </p>
+            </section>
+          ) : (
+            <section className="card">
+              <h2>No anomaly selected</h2>
+              <p className="muted small">
+                Pick an anomaly on the left, or submit a cost event below.
+              </p>
+            </section>
+          )}
+
+          {shownEvent ? (
+            <div className="two-column">
+              <OwnershipPanel
+                event={shownEvent}
+                ownership={workflow?.ownership_status ?? null}
+                policy={policy}
+              />
+              <BudgetPanel event={shownEvent} budget={workflow?.budget_flags ?? null} />
+            </div>
+          ) : null}
+
+          {workflow ? (
+            <ReviewResult workflow={workflow} onSelectAudit={setSelectedAuditId} />
+          ) : (
+            <section className="card hint">
+              <h2>Review not started</h2>
+              <p className="muted small">
+                Press “Run anomaly review” to execute the five agents. The result
+                shows every triggered rule, all applicable recommendations, the
+                explanation and the audit reference.
+              </p>
+            </section>
+          )}
+
+          <EventForm busy={busy} onSubmit={submitCustomEvent} />
+
+          <AuditTrail
+            records={auditRecords}
+            selectedAuditId={selectedAuditId}
+            onSelect={setSelectedAuditId}
+          />
+        </div>
+      </main>
+    </div>
+  );
+}
+</file>
+
+<file path="frontend/src/main.tsx">
+import React from "react";
+import ReactDOM from "react-dom/client";
+
+import App from "./App";
+import "./styles.css";
+
+ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>,
+);
+</file>
+
+<file path="frontend/src/styles.css">
+:root {
+  --bg: #f4f6fa;
+  --surface: #ffffff;
+  --border: #dfe4ec;
+  --text: #1c2432;
+  --muted: #5f6b7d;
+  --primary: #1f4fd8;
+  --primary-dark: #173ba6;
+  --ok: #16794f;
+  --warn: #a04b00;
+  --danger: #b42318;
+  --chip-bg: #eef2fb;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+h1 {
+  font-size: 20px;
+  margin: 0 0 4px;
+}
+
+h2 {
+  font-size: 15px;
+  margin: 0 0 6px;
+}
+
+h3 {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin: 18px 0 8px;
+}
+
+code {
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 12px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.small {
+  font-size: 12px;
+}
+
+.app {
+  max-width: 1500px;
+  margin: 0 auto;
+  padding: 16px 20px 48px;
+}
+
+.app-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 8px 4px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.header-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.status-dot.online {
+  background: var(--ok);
+}
+
+.status-dot.offline {
+  background: var(--danger);
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  gap: 16px;
+  margin-top: 16px;
+  align-items: start;
+}
+
+.sidebar,
+.content {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.card-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.two-column {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.description {
+  margin: 10px 0 0;
+  color: var(--muted);
+}
+
+/* Buttons */
+button {
+  font: inherit;
+  cursor: pointer;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  padding: 8px 12px;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+button:hover:not(:disabled) {
+  border-color: var(--primary);
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+button.primary {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+  font-weight: 600;
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--primary-dark);
+}
+
+.link-button {
+  border: none;
+  background: none;
+  color: var(--primary);
+  padding: 0;
+  text-decoration: underline;
+}
+
+/* Anomaly list */
+.anomaly-list,
+.scenario-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.anomaly-item {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-left: 3px solid transparent;
+}
+
+.anomaly-item.selected {
+  border-left-color: var(--primary);
+  background: #f0f4ff;
+  border-color: var(--border);
+}
+
+.anomaly-name {
+  font-weight: 600;
+}
+
+.anomaly-numbers {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+
+.scenario-button {
+  width: 100%;
+  text-align: left;
+  font-size: 12px;
+}
+
+.variance.up {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.variance.down {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+/* KPI fields */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.kpi-grid.compact {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fafbfe;
+}
+
+.field-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.field-value {
+  font-weight: 600;
+}
+
+.field-value.missing {
+  color: var(--danger);
+}
+
+.field-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* Chips and badges */
+.chip {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.action-tagging-fix {
+  background: #fff4e5;
+  color: #8a4b00;
+  border-color: #f3d4a8;
+}
+
+.action-budget-escalation {
+  background: #fdecec;
+  color: var(--danger);
+  border-color: #f5c6c1;
+}
+
+.action-investigate-spike {
+  background: #efe9ff;
+  color: #4c2aa8;
+  border-color: #d6c9f7;
+}
+
+.action-owner-review {
+  background: #e8f1ff;
+  color: var(--primary-dark);
+  border-color: #c3d6f8;
+}
+
+.action-no-action {
+  background: #e9f7f0;
+  color: var(--ok);
+  border-color: #bfe6d1;
+}
+
+.badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+}
+
+.severity-low,
+.badge.neutral {
+  background: #eef0f4;
+  color: var(--muted);
+}
+
+.severity-medium {
+  background: #fff4e5;
+  color: var(--warn);
+  border-color: #f3d4a8;
+}
+
+.severity-high {
+  background: #fdecec;
+  color: var(--danger);
+  border-color: #f5c6c1;
+}
+
+.badge.tag-ok,
+.trace-completed {
+  background: #e9f7f0;
+  color: var(--ok);
+  border-color: #bfe6d1;
+}
+
+.badge.tag-missing,
+.trace-failed {
+  background: #fdecec;
+  color: var(--danger);
+  border-color: #f5c6c1;
+}
+
+.trace-skipped {
+  background: #eef0f4;
+  color: var(--muted);
+}
+
+.action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0 4px;
+}
+
+/* Trend chart */
+.trend {
+  position: relative;
+  margin: 12px 0 8px;
+  padding-top: 20px;
+}
+
+.trend-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  height: 190px;
+  border-bottom: 1px solid var(--border);
+}
+
+.trend-column {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  height: 100%;
+  min-width: 0;
+}
+
+.trend-value {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.trend-bar {
+  width: 70%;
+  background: #9fb6e8;
+  border-radius: 3px 3px 0 0;
+  min-height: 2px;
+}
+
+.trend-bar.current {
+  background: var(--primary);
+}
+
+.trend-label {
+  font-size: 10px;
+  color: var(--muted);
+  margin-top: 4px;
+  text-align: center;
+}
+
+.trend-baseline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1px dashed #b42318;
+  font-size: 10px;
+  color: #b42318;
+  text-align: right;
+  pointer-events: none;
+}
+
+/* Tables */
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 8px;
+  font-size: 12.5px;
+}
+
+.data-table th,
+.data-table td {
+  text-align: left;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.data-table th {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.data-table tbody tr:hover {
+  background: #fafbfe;
+}
+
+tr.highlight-row {
+  background: #f0f4ff;
+}
+
+/* Notes */
+.note {
+  margin: 10px 0 0;
+  padding: 9px 11px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+
+.note.warning {
+  background: #fff6ec;
+  border: 1px solid #f3d4a8;
+  color: #7c4a00;
+}
+
+.banner.error {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: #fdecec;
+  border: 1px solid #f5c6c1;
+  color: var(--danger);
+}
+
+/* Decision */
+.decision-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.headline {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 4px 0 10px;
+}
+
+.narrative {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.narrative.limitations li {
+  color: var(--warn);
+}
+
+.narrative.guardrails li {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.rule-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rule {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warn);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rule-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rule p {
+  margin: 0;
+}
+
+/* Trace */
+.trace {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.trace-item {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+
+.trace-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.trace-step {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--primary);
+  color: #fff;
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.trace-item p {
+  margin: 6px 0 0;
+}
+
+/* Definition list and progress */
+.definition-list {
+  margin: 12px 0 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+}
+
+.definition-list dt {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.definition-list dd {
+  margin: 2px 0 0;
+  font-weight: 500;
+}
+
+.progress {
+  height: 10px;
+  background: #eef0f4;
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 12px;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--primary);
+}
+
+.progress-fill.over {
+  background: var(--danger);
+}
+
+.progress-caption {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  margin-top: 6px;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* Form */
+.event-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.event-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.event-form input[type="text"],
+.event-form input[type="number"],
+.event-form input[type="date"],
+.event-form input:not([type]) {
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+  color: var(--text);
+  background: #fff;
+}
+
+.event-form label.checkbox {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  align-self: end;
+  padding-bottom: 8px;
+}
+
+.event-form .full {
+  grid-column: 1 / -1;
+}
+
+.form-actions {
+  grid-column: 1 / -1;
+}
+
+.hint h2 {
+  color: var(--muted);
+}
+
+@media (max-width: 1100px) {
+  .layout {
+    grid-template-columns: 1fr;
+  }
+
+  .two-column {
+    grid-template-columns: 1fr;
+  }
+}
+</file>
+
+<file path="frontend/src/types.ts">
+export type ActionType =
+  | "NO_ACTION"
+  | "OWNER_REVIEW"
+  | "INVESTIGATE_SPIKE"
+  | "TAGGING_FIX"
+  | "BUDGET_ESCALATION";
+
+export type Severity = "LOW" | "MEDIUM" | "HIGH";
+
+export type WorkflowStatus = "PENDING" | "COMPLETED" | "INVALID_INPUT" | "FAILED";
+
+export interface CostEvent {
+  resource_id: string;
+  resource_name: string;
+  resource_type: string;
+  subscription_id: string | null;
+  currency: string;
+  cost_period_start: string;
+  cost_period_end: string;
+  baseline_cost: number;
+  current_cost: number;
+  budget_threshold: number;
+  owner: string | null;
+  tags: Record<string, string>;
+  planned_change: boolean;
+  change_reference: string | null;
+  change_note: string | null;
+}
+
+export interface MonthlySpend {
+  month: string;
+  cost: number;
+}
+
+export interface AnomalyRecord {
+  resource_id: string;
+  resource_name: string;
+  resource_type: string;
+  scenario_id: string | null;
+  description: string;
+  history: MonthlySpend[];
+  event: CostEvent;
+  expected_actions: ActionType[];
+}
+
+export interface ScenarioSummary {
+  scenario_id: string;
+  name: string;
+  description: string;
+  expected_actions: ActionType[];
+  event: CostEvent;
+}
+
+export interface ValidationOutput {
+  is_valid: boolean;
+  errors: string[];
+  warnings: string[];
+  checked_fields: string[];
+  period_days: number | null;
+}
+
+export interface VarianceOutput {
+  baseline_cost: number;
+  current_cost: number;
+  absolute_variance: number;
+  percentage_variance: number;
+  direction: "INCREASE" | "DECREASE" | "FLAT";
+  severity: Severity;
+  thresholds: Record<string, number>;
+}
+
+export interface OwnershipOutput {
+  owner: string | null;
+  owner_found: boolean;
+  required_tags: string[];
+  missing_tags: string[];
+  required_tags_present: boolean;
+  is_compliant: boolean;
+  missing_metadata: string[];
+}
+
+export interface BudgetChangeOutput {
+  budget_threshold: number;
+  current_cost: number;
+  budget_breached: boolean;
+  budget_excess: number;
+  budget_utilisation_percent: number;
+  planned_change: boolean;
+  change_reference: string | null;
+  change_note: string | null;
+  change_status: "APPROVED_CHANGE_RECORDED" | "NO_CHANGE_RECORDED";
+}
+
+export interface RuleEvaluation {
+  rule_id: string;
+  description: string;
+  triggered: boolean;
+  action: ActionType;
+  reason: string;
+}
+
+export interface EvidenceItem {
+  source_agent: string;
+  metric: string;
+  value: string;
+  detail: string;
+}
+
+export interface DecisionOutput {
+  decision_status: "RECOMMENDED" | "INVALID_INPUT" | "INCOMPLETE";
+  is_actionable: boolean;
+  actions: ActionType[];
+  triggered_rules: string[];
+  reasons: string[];
+  evidence: EvidenceItem[];
+  rule_evaluations: RuleEvaluation[];
+  priority: Severity;
+  score: number;
+  guardrails: string[];
+  automated_shutdown: boolean;
+}
+
+export interface Explanation {
+  headline: string;
+  narrative: string[];
+  rule_reasons: string[];
+  evidence: EvidenceItem[];
+  limitations: string[];
+  guardrails: string[];
+}
+
+export interface AgentTrace {
+  step: number;
+  agent: string;
+  status: "COMPLETED" | "SKIPPED" | "FAILED";
+  summary: string;
+  output: Record<string, unknown> | null;
+  started_at: string;
+  duration_ms: number;
+}
+
+export interface WorkflowContext {
+  workflow_id: string;
+  scenario_id: string | null;
+  status: WorkflowStatus;
+  cost_event: CostEvent;
+  validated_event: CostEvent | null;
+  validation_result: ValidationOutput | null;
+  variance_metrics: VarianceOutput | null;
+  ownership_status: OwnershipOutput | null;
+  budget_flags: BudgetChangeOutput | null;
+  change_context: Record<string, unknown>;
+  agent_outputs: AgentTrace[];
+  final_recommendation: DecisionOutput | null;
+  explanation: Explanation | null;
+  audit_reference: string | null;
+  errors: string[];
+  submitted_at: string;
+  completed_at: string | null;
+}
+
+export interface AuditRecord {
+  audit_id: string;
+  workflow_id: string;
+  scenario_id: string | null;
+  executed_at: string;
+  input_reference: { cost_event: CostEvent };
+  input_hash: string;
+  policy: Record<string, unknown>;
+  agent_sequence: string[];
+  agent_outputs: Record<string, unknown>;
+  triggered_rules: string[];
+  final_actions: string[];
+  explanation_summary: string;
+  errors: string[];
+  fallback_status: string;
+  status: string;
+}
+
+export interface FinOpsPolicy {
+  required_tags: string[];
+  medium_variance_percent: number;
+  high_variance_percent: number;
+  max_period_days: number;
+  allow_automated_resource_shutdown: boolean;
+}
+</file>
+
+<file path="frontend/index.html">
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AA014 - Cloud Cost Anomaly Review</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+</file>
+
+<file path="frontend/package.json">
+{
+  "name": "aa014-cloud-cost-intelligence-frontend",
+  "private": true,
+  "version": "1.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4173"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11"
+  }
+}
+</file>
+
+<file path="frontend/tsconfig.json">
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "lib": ["ES2020", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "types": ["vite/client"]
+  },
+  "include": ["src", "vite.config.ts"]
+}
+</file>
+
+<file path="frontend/vite.config.ts">
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    host: "127.0.0.1",
+    port: 5173,
+    proxy: {
+      "/api": { target: "http://127.0.0.1:8000", changeOrigin: true },
+      "/health": { target: "http://127.0.0.1:8000", changeOrigin: true },
+    },
+  },
+});
+</file>
+
+<file path=".gitignore">
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+
+# Local
+.env
+.DS_Store
+</file>
+
+<file path="README.md">
+# AA014 - Cloud Cost Anomaly Review Intelligence
+
+Deterministic Agentic AI MVP for Cloud FinOps (RealRails Batch 2, Phase 1.1).
+
+A cost snapshot enters the system, five domain agents produce structured
+findings, a deterministic decision engine evaluates every business rule, and
+the workflow returns all applicable recommendations with grounded evidence and
+an audit record.
+
+```text
+Business input (cost snapshot)
+  -> Cost Intake Agent (validation + normalisation)
+  -> Variance Agent (absolute / percentage variance, severity band)
+  -> Ownership & Tagging Agent (owner + required cost-allocation tags)
+  -> Budget & Change Agent (budget breach + planned-change context)
+  -> FinOps Decision Agent (deterministic rules, all actions kept)
+  -> Explanation + evidence
+  -> Audit record
+  -> React UI
+```
+
+## Stack
+
+- Backend: Python 3.11+, FastAPI, Pydantic v2, pytest
+- Frontend: React 18, Vite 5, TypeScript
+- Storage: in-memory workflow and audit stores (MVP only)
+- No LangGraph, no LLM, no RAG, no vector store, no cloud integration
+
+## Setup
+
+### Backend
+
+```bash
+cd backend
+python -m venv .venv
+# Windows (Git Bash)
+./.venv/Scripts/python.exe -m pip install -r requirements.txt
+# macOS / Linux
+# source .venv/bin/activate && pip install -r requirements.txt
+```
+
+Run the API:
+
+```bash
+cd backend
+./.venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+- API: http://127.0.0.1:8000
+- Swagger: http://127.0.0.1:8000/docs
+- Health: http://127.0.0.1:8000/health
+
+Run the tests (96 tests):
+
+```bash
+cd backend
+./.venv/Scripts/python.exe -m pytest
+```
+
+### Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+- UI: http://127.0.0.1:5173
+- The dev server proxies `/api` and `/health` to `http://127.0.0.1:8000`.
+
+Production build check: `npm run build`.
+
+## API endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | Service health |
+| GET | `/api/policy` | Active deterministic policy (bands, required tags) |
+| GET | `/api/anomalies` | Seeded anomalies with historical spend |
+| GET | `/api/anomalies/{resource_id}` | One anomaly |
+| GET | `/api/scenarios` | Seeded sample scenarios |
+| POST | `/api/scenarios/{scenario_id}/run` | Run a sample scenario through the workflow |
+| POST | `/api/workflows` | Submit a cost event, run the workflow, return the context |
+| GET | `/api/workflows` | Recent workflow summaries |
+| GET | `/api/workflows/{workflow_id}` | Full workflow context |
+| GET | `/api/audit` | Audit records (newest first) |
+| GET | `/api/audit/{audit_id}` | One audit record |
+
+Example: run the simultaneous-findings scenario.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/scenarios/D_SIMULTANEOUS_FINDINGS/run
+```
+
+Example: submit a custom cost event.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/workflows \
+  -H "Content-Type: application/json" \
+  -d '{
+    "resource_id": "res-demo-1",
+    "resource_name": "demo-vm",
+    "resource_type": "Compute",
+    "cost_period_start": "2026-11-01",
+    "cost_period_end": "2026-11-30",
+    "baseline_cost": 10000,
+    "current_cost": 18000,
+    "budget_threshold": 12000,
+    "owner": null,
+    "tags": {"environment": "production"},
+    "planned_change": false
+  }'
+```
+
+## Agents
+
+| Agent | File | Responsibility | Output |
+|---|---|---|---|
+| Cost Intake Agent | `app/agents/cost_intake_agent.py` | Validate identifiers, cost period, numbers and baseline; normalise text fields | `ValidationOutput`, `validated_event` |
+| Variance Agent | `app/agents/variance_agent.py` | Absolute and percentage variance, direction, severity band from policy | `VarianceOutput` |
+| Ownership & Tagging Agent | `app/agents/ownership_tagging_agent.py` | Owner and required tag checks | `OwnershipOutput` |
+| Budget & Change Agent | `app/agents/budget_change_agent.py` | Budget breach, utilisation, planned-change context | `BudgetChangeOutput`, `change_context` |
+| FinOps Decision Agent | `app/agents/finops_decision_agent.py` | Evaluate every rule independently, keep every action | `DecisionOutput` |
+
+## Deterministic rules
+
+| Rule | Condition | Action |
+|---|---|---|
+| `R01_OWNER_MISSING` | No owner recorded | `TAGGING_FIX` |
+| `R02_REQUIRED_TAGS_MISSING` | Required tag missing | `TAGGING_FIX` |
+| `R03_BUDGET_THRESHOLD_BREACH` | Current spend > budget | `BUDGET_ESCALATION` |
+| `R04_LARGE_UNEXPLAINED_VARIANCE` | Increase >= HIGH band, no approved change | `INVESTIGATE_SPIKE` |
+| `R05_MODERATE_UNEXPLAINED_VARIANCE` | Increase in MEDIUM band, no approved change | `OWNER_REVIEW` |
+| `R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE` | Increase in MEDIUM/HIGH band with approved change | `OWNER_REVIEW` |
+| `R07_NO_FINDINGS` | No other rule triggered, input valid | `NO_ACTION` |
+| `R00_INPUT_VALIDATION_FAILED` | Validation failed | none (no actionable recommendation) |
+| `R90_WORKFLOW_INCOMPLETE` | An agent output is missing | none (no actionable recommendation) |
+
+There is no priority hierarchy. Every rule runs, no rule suppresses another,
+and all triggered rules and actions stay in the output. Actions are reported in
+a fixed order (`TAGGING_FIX`, `BUDGET_ESCALATION`, `INVESTIGATE_SPIKE`,
+`OWNER_REVIEW`, `NO_ACTION`) so identical input produces identical output.
+
+Guardrails: the system never shuts down, resizes or stops a resource, and has no
+billing or financial authority.
+
+## Sample scenarios
+
+| Scenario | Condition | Expected actions |
+|---|---|---|
+| A `A_EXPECTED_GROWTH` | +20%, approved change `CHG-1042` | `OWNER_REVIEW` |
+| B `B_UNEXPLAINED_SPIKE` | +80%, no recorded change | `INVESTIGATE_SPIKE` |
+| C `C_BUDGET_BREACH` | +15%, spend above budget | `BUDGET_ESCALATION` |
+| D `D_SIMULTANEOUS_FINDINGS` | No owner, missing tags, budget breach, +130% unexplained | `TAGGING_FIX`, `BUDGET_ESCALATION`, `INVESTIGATE_SPIKE` |
+| E `E_NO_ACTION` | +2.67%, complete metadata, within budget | `NO_ACTION` |
+| F `F_MODERATE_UNEXPLAINED` | +37.5%, no recorded change | `OWNER_REVIEW` |
+
+## Project structure
+
+```text
+backend/
+  app/
+    main.py                    FastAPI app, CORS, health
+    config.py                  configurable FinOpsPolicy (thresholds, tags)
+    api/routes.py              HTTP endpoints
+    agents/                    five domain agents
+    models/                    cost event, agent outputs, context, explanation, audit, catalogue
+    services/
+      context_builder.py       run-scoped WorkflowContext
+      workflow_orchestrator.py sequencing, error handling
+      explanation_service.py   grounded explanation
+      evidence.py              evidence from agent outputs
+      audit_service.py         audit record builder
+      stores.py                in-memory workflow and audit stores
+      sample_data.py           seeded anomalies and scenarios
+  tests/                       96 pytest tests
+  requirements.txt
+frontend/
+  src/
+    App.tsx                    shell and data loading
+    api.ts                     typed API client
+    types.ts                   shared types
+    components/                anomaly list, detail, trend, ownership, budget,
+                               review result, event form, audit trail
+  vite.config.ts               dev proxy to the backend
+```
+
+## Configuration
+
+Environment variables (read at process start):
+
+- `AA014_MEDIUM_VARIANCE_PERCENT` (default `20`)
+- `AA014_HIGH_VARIANCE_PERCENT` (default `50`)
+- `AA014_MAX_PERIOD_DAYS` (default `31`)
+- `AA014_REQUIRED_TAGS` (default `environment,team,cost_center`)
+
+The active policy is visible at `GET /api/policy`.
+
+## Assumptions
+
+The Product Bible does not fix numeric bands or several edge cases. These
+decisions are documented in code:
+
+1. Severity bands are 20% and 50% (kept from the existing project code) and are
+   configurable. Severity uses the absolute size of the change; direction is
+   reported separately and only increases trigger anomaly rules.
+2. An approved planned change is represented by `planned_change = true`.
+   `change_reference` is optional supporting evidence; when it is absent the
+   explanation reports that limitation.
+3. A missing owner or a missing tag is a business finding, not invalid input.
+   It must still produce a recommendation (`TAGGING_FIX`).
+4. Budget breach is strict: spend must be greater than the threshold.
+5. Moderate unexplained growth (`R05`) is routed to `OWNER_REVIEW`, because the
+   Product Bible names only "large unexplained variance" for investigation.
+   This keeps small valid changes at `NO_ACTION`.
+6. `baseline_cost` must be greater than zero, otherwise percentage variance
+   cannot be calculated and the input is rejected.
+7. Cost periods longer than 31 days are rejected; the MVP reviews monthly
+   snapshots.
+8. Invalid or incomplete workflows return no action list. A "reliable looking"
+   recommendation is never produced from bad data.
+
+## Known limitations
+
+- In-memory stores: workflows and audit records are lost on restart.
+- No authentication; single local analyst.
+- Seeded data only; no cloud billing integration.
+- Severity bands and the priority score are configuration and heuristics, not
+  financial forecasts.
+- The MVP does not model currency conversion, credits, discounts or commitment
+  accounting.
+- Future phases (LangGraph routing, controlled LLM summaries) are out of scope
+  for Phase 1.1.
+</file>
+
+<file path="backend/app/agents/__init__.py">
+
+</file>
+
+<file path="backend/app/agents/budget_change_agent.py">
+"""Budget & Change Agent.
+
+One responsibility: check the configured budget threshold and report the
+known planned-change context. It does not decide an action.
+"""
+
+from __future__ import annotations
+
+from app.config import FinOpsPolicy
+from app.models.agent_outputs import BudgetChangeOutput
+from app.models.cost_event import CostEvent
+
+AGENT_NAME = "Budget & Change Agent"
+
+
+def run_budget_change_check(
+    event: CostEvent, policy: FinOpsPolicy | None = None
+) -> BudgetChangeOutput:
+    """Compare current spend with the budget and record planned-change context."""
+    budget_threshold = round(event.budget_threshold, 2)
+    current_cost = round(event.current_cost, 2)
+
+    budget_excess = round(max(current_cost - budget_threshold, 0.0), 2)
+    # Assumption: a breach happens only when spend is strictly above budget.
+    budget_breached = current_cost > budget_threshold
+
+    utilisation = round((current_cost / budget_threshold) * 100, 2)
+
+    planned_change = bool(event.planned_change)
+    change_reference = event.change_reference or None
+
+    return BudgetChangeOutput(
+        budget_threshold=budget_threshold,
+        current_cost=current_cost,
+        budget_breached=budget_breached,
+        budget_excess=budget_excess,
+        budget_utilisation_percent=utilisation,
+        planned_change=planned_change,
+        change_reference=change_reference,
+        change_note=event.change_note,
+        change_status=(
+            "APPROVED_CHANGE_RECORDED" if planned_change else "NO_CHANGE_RECORDED"
+        ),
+    )
+
+
+def build_change_context(
+    event: CostEvent, budget_change: BudgetChangeOutput
+) -> dict:
+    """Change context stored in the shared workflow context."""
+    return {
+        "planned_change": budget_change.planned_change,
+        "change_status": budget_change.change_status,
+        "change_reference": budget_change.change_reference,
+        "change_note": budget_change.change_note,
+        "cost_period_start": event.cost_period_start.isoformat(),
+        "cost_period_end": event.cost_period_end.isoformat(),
+        "budget_threshold": budget_change.budget_threshold,
+        "current_cost": budget_change.current_cost,
+        "budget_excess": budget_change.budget_excess,
+    }
+</file>
+
+<file path="backend/app/agents/finops_decision_agent.py">
+"""FinOps Decision Agent - deterministic decision engine.
+
+Design rules (Product Bible section 12 and 13):
+
+* Every rule is evaluated independently.  There is no priority hierarchy and
+  no rule can suppress another rule.
+* All triggered rules and all applicable actions are kept in the output.
+* Actions are reported in a fixed order (see ``ACTION_ORDER``) so that the
+  same input and the same policy always produce the same result.
+* The agent never shuts down or modifies a cloud resource.  That is a
+  structural guardrail: no action type exists for it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+from app.config import FinOpsPolicy, get_policy
+from app.models.agent_outputs import (
+    ACTION_ORDER,
+    ActionType,
+    BudgetChangeOutput,
+    DecisionOutput,
+    EvidenceItem,
+    OwnershipOutput,
+    RuleEvaluation,
+    VarianceOutput,
+)
+from app.models.cost_event import CostEvent
+from app.models.workflow_context import WorkflowContext
+from app.services.evidence import collect_evidence
+
+AGENT_NAME = "FinOps Decision Agent"
+
+GUARDRAIL_NO_AUTOMATED_ACTION = (
+    "G01: This workflow only recommends a review route. It never shuts down, "
+    "resizes, stops or otherwise modifies a cloud resource."
+)
+GUARDRAIL_NO_FINANCIAL_ACTION = (
+    "G02: This workflow has no billing or financial-commitment authority."
+)
+
+
+@dataclass(frozen=True)
+class RuleInputs:
+    """Structured inputs available to each rule."""
+
+    event: CostEvent
+    variance: VarianceOutput
+    ownership: OwnershipOutput
+    budget: BudgetChangeOutput
+
+
+@dataclass(frozen=True)
+class DecisionRule:
+    """One deterministic business rule.
+
+    ``evaluate`` returns a reason string when the rule triggers, otherwise
+    ``None``.  A reason is produced from actual agent output only.
+    """
+
+    rule_id: str
+    action: ActionType
+    description: str
+    evaluate: Callable[[RuleInputs, FinOpsPolicy], str | None]
+
+
+def _money(value: float, currency: str) -> str:
+    return f"{value:,.2f} {currency}"
+
+
+def _owner_missing(inputs: RuleInputs, policy: FinOpsPolicy) -> str | None:
+    if inputs.ownership.owner_found:
+        return None
+    return (
+        f"No owner is recorded for {inputs.event.resource_id}, so no accountable "
+        "team can review this cost finding."
+    )
+
+
+def _required_tags_missing(inputs: RuleInputs, policy: FinOpsPolicy) -> str | None:
+    if inputs.ownership.required_tags_present:
+        return None
+    return (
+        "Required cost-allocation tags are missing: "
+        f"{', '.join(inputs.ownership.missing_tags)}."
+    )
+
+
+def _budget_breach(inputs: RuleInputs, policy: FinOpsPolicy) -> str | None:
+    budget = inputs.budget
+    if not budget.budget_breached:
+        return None
+    currency = inputs.event.currency
+    return (
+        f"Current spend {_money(budget.current_cost, currency)} exceeds the budget "
+        f"of {_money(budget.budget_threshold, currency)} by "
+        f"{_money(budget.budget_excess, currency)} "
+        f"({budget.budget_utilisation_percent:.2f}% of budget)."
+    )
+
+
+def _large_unexplained_variance(
+    inputs: RuleInputs, policy: FinOpsPolicy
+) -> str | None:
+    variance = inputs.variance
+    if inputs.budget.planned_change:
+        return None
+    if variance.direction != "INCREASE" or variance.severity != "HIGH":
+        return None
+    if abs(variance.percentage_variance) < policy.high_variance_percent:
+        return None
+    return (
+        f"Cost increased {variance.percentage_variance:+.2f}% "
+        f"({_money(variance.absolute_variance, inputs.event.currency)}) above "
+        "baseline and no approved planned change is recorded. The large-variance "
+        f"band starts at {policy.high_variance_percent:.2f}%."
+    )
+
+
+def _moderate_unexplained_variance(
+    inputs: RuleInputs, policy: FinOpsPolicy
+) -> str | None:
+    variance = inputs.variance
+    if inputs.budget.planned_change:
+        return None
+    if variance.direction != "INCREASE" or variance.severity != "MEDIUM":
+        return None
+    return (
+        f"Cost increased {variance.percentage_variance:+.2f}% "
+        f"({_money(variance.absolute_variance, inputs.event.currency)}) above "
+        "baseline with no approved planned change recorded. The owner should "
+        "confirm whether the movement is understood."
+    )
+
+
+def _variance_explained_by_approved_change(
+    inputs: RuleInputs, policy: FinOpsPolicy
+) -> str | None:
+    variance = inputs.variance
+    if not inputs.budget.planned_change:
+        return None
+    if variance.direction != "INCREASE" or variance.severity == "LOW":
+        return None
+    reference = inputs.budget.change_reference or "no change reference recorded"
+    return (
+        f"Cost increased {variance.percentage_variance:+.2f}% and an approved "
+        f"planned change is recorded ({reference}). A moderate change was "
+        "expected, so the owner confirms the outcome instead of investigating "
+        "an anomaly."
+    )
+
+
+DECISION_RULES: tuple[DecisionRule, ...] = (
+    DecisionRule(
+        rule_id="R01_OWNER_MISSING",
+        action="TAGGING_FIX",
+        description="Resource has no recorded owner.",
+        evaluate=_owner_missing,
+    ),
+    DecisionRule(
+        rule_id="R02_REQUIRED_TAGS_MISSING",
+        action="TAGGING_FIX",
+        description="Resource is missing required cost-allocation tags.",
+        evaluate=_required_tags_missing,
+    ),
+    DecisionRule(
+        rule_id="R03_BUDGET_THRESHOLD_BREACH",
+        action="BUDGET_ESCALATION",
+        description="Current spend exceeds the configured budget threshold.",
+        evaluate=_budget_breach,
+    ),
+    DecisionRule(
+        rule_id="R04_LARGE_UNEXPLAINED_VARIANCE",
+        action="INVESTIGATE_SPIKE",
+        description="Large cost variance with no approved planned change.",
+        evaluate=_large_unexplained_variance,
+    ),
+    DecisionRule(
+        rule_id="R05_MODERATE_UNEXPLAINED_VARIANCE",
+        action="OWNER_REVIEW",
+        description="Moderate cost variance with no approved planned change.",
+        evaluate=_moderate_unexplained_variance,
+    ),
+    DecisionRule(
+        rule_id="R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE",
+        action="OWNER_REVIEW",
+        description="Cost variance is associated with an approved planned change.",
+        evaluate=_variance_explained_by_approved_change,
+    ),
+)
+
+NO_FINDINGS_RULE_ID = "R07_NO_FINDINGS"
+
+PRIORITY_SCORE_BASE = {"LOW": 15, "MEDIUM": 45, "HIGH": 75}
+HIGH_PRIORITY_ACTIONS: frozenset[ActionType] = frozenset(
+    {"BUDGET_ESCALATION", "INVESTIGATE_SPIKE"}
+)
+MEDIUM_PRIORITY_ACTIONS: frozenset[ActionType] = frozenset(
+    {"TAGGING_FIX", "OWNER_REVIEW"}
+)
+
+
+def _guardrails(policy: FinOpsPolicy) -> list[str]:
+    return [
+        GUARDRAIL_NO_AUTOMATED_ACTION,
+        GUARDRAIL_NO_FINANCIAL_ACTION,
+        "Policy allows automated resource shutdown: "
+        f"{str(policy.allow_automated_resource_shutdown).lower()} "
+        "(enforced as false by the decision engine).",
+    ]
+
+
+def _finalise(
+    evaluations: list[RuleEvaluation],
+    variance: VarianceOutput | None,
+    evidence: list[EvidenceItem],
+    policy: FinOpsPolicy,
+) -> DecisionOutput:
+    """Build the decision output from evaluated rules, keeping every finding."""
+    triggered = [evaluation for evaluation in evaluations if evaluation.triggered]
+
+    triggered_actions = {evaluation.action for evaluation in triggered}
+    actions: list[ActionType] = [
+        action for action in ACTION_ORDER if action in triggered_actions
+    ]
+
+    reasons = [
+        f"{evaluation.rule_id}: {evaluation.reason}" for evaluation in triggered
+    ]
+
+    if not triggered:
+        no_findings = RuleEvaluation(
+            rule_id=NO_FINDINGS_RULE_ID,
+            description="No deterministic rule applies to this cost event.",
+            triggered=True,
+            action="NO_ACTION",
+            reason=(
+                "No configured rule was triggered for this valid cost event."
+            ),
+        )
+        evaluations = evaluations + [no_findings]
+        triggered = [no_findings]
+        actions = ["NO_ACTION"]
+        reasons = [f"{NO_FINDINGS_RULE_ID}: {no_findings.reason}"]
+
+    if any(action in HIGH_PRIORITY_ACTIONS for action in actions):
+        priority = "HIGH"
+    elif any(action in MEDIUM_PRIORITY_ACTIONS for action in actions):
+        priority = "MEDIUM"
+    else:
+        priority = "LOW"
+
+    base = PRIORITY_SCORE_BASE[variance.severity] if variance else 0
+    score = min(100, base + 10 * (len(actions) - 1))
+
+    return DecisionOutput(
+        decision_status="RECOMMENDED",
+        is_actionable=True,
+        actions=actions,
+        triggered_rules=[evaluation.rule_id for evaluation in triggered],
+        reasons=reasons,
+        evidence=evidence,
+        rule_evaluations=evaluations,
+        priority=priority,  # type: ignore[arg-type]
+        score=score,
+        guardrails=_guardrails(policy),
+        automated_shutdown=False,
+    )
+
+
+def run_finops_decision(
+    context: WorkflowContext, policy: FinOpsPolicy | None = None
+) -> DecisionOutput:
+    """Evaluate every rule and return all applicable recommendations."""
+    policy = policy or get_policy()
+    evidence = collect_evidence(context)
+
+    validation = context.validation_result
+    if validation is None or not validation.is_valid:
+        errors = validation.errors if validation is not None else []
+        reasons = (
+            [f"R00_INPUT_VALIDATION_FAILED: {message}" for message in errors]
+            or ["R00_INPUT_VALIDATION_FAILED: the input was not validated."]
+        )
+        return DecisionOutput(
+            decision_status="INVALID_INPUT",
+            is_actionable=False,
+            actions=[],
+            triggered_rules=["R00_INPUT_VALIDATION_FAILED"],
+            reasons=reasons,
+            evidence=evidence,
+            rule_evaluations=[],
+            priority="LOW",
+            score=0,
+            guardrails=_guardrails(policy),
+            automated_shutdown=False,
+        )
+
+    missing_outputs = [
+        name
+        for name, value in (
+            ("validated_event", context.validated_event),
+            ("variance_metrics", context.variance_metrics),
+            ("ownership_status", context.ownership_status),
+            ("budget_flags", context.budget_flags),
+        )
+        if value is None
+    ]
+    if missing_outputs:
+        return DecisionOutput(
+            decision_status="INCOMPLETE",
+            is_actionable=False,
+            actions=[],
+            triggered_rules=["R90_WORKFLOW_INCOMPLETE"],
+            reasons=[
+                "R90_WORKFLOW_INCOMPLETE: missing agent output(s): "
+                + ", ".join(missing_outputs)
+                + ". No recommendation is produced from an incomplete workflow."
+            ],
+            evidence=evidence,
+            rule_evaluations=[],
+            priority="LOW",
+            score=0,
+            guardrails=_guardrails(policy),
+            automated_shutdown=False,
+        )
+
+    inputs = RuleInputs(
+        event=context.validated_event,  # type: ignore[arg-type]
+        variance=context.variance_metrics,  # type: ignore[arg-type]
+        ownership=context.ownership_status,  # type: ignore[arg-type]
+        budget=context.budget_flags,  # type: ignore[arg-type]
+    )
+
+    evaluations: list[RuleEvaluation] = []
+    for rule in DECISION_RULES:  # every rule runs, nothing short-circuits
+        reason = rule.evaluate(inputs, policy)
+        evaluations.append(
+            RuleEvaluation(
+                rule_id=rule.rule_id,
+                description=rule.description,
+                triggered=reason is not None,
+                action=rule.action,
+                reason=reason or "",
+            )
+        )
+
+    return _finalise(evaluations, inputs.variance, evidence, policy)
+</file>
+
+<file path="backend/app/agents/ownership_tagging_agent.py">
+"""Ownership & Tagging Agent.
+
+One responsibility: verify resource ownership and required cost-allocation
+tags. It does not decide an action.
+"""
+
+from __future__ import annotations
+
+from app.config import FinOpsPolicy
+from app.models.agent_outputs import OwnershipOutput
+from app.models.cost_event import CostEvent
+
+AGENT_NAME = "Ownership & Tagging Agent"
+
+
+def run_ownership_check(event: CostEvent, policy: FinOpsPolicy) -> OwnershipOutput:
+    owner = event.owner.strip() if event.owner and event.owner.strip() else None
+    owner_found = owner is not None
+
+    missing_tags = [
+        tag
+        for tag in policy.required_tags
+        if not str(event.tags.get(tag, "")).strip()
+    ]
+
+    missing_metadata: list[str] = []
+    if not owner_found:
+        missing_metadata.append("owner")
+    missing_metadata.extend(f"tag:{tag}" for tag in missing_tags)
+
+    return OwnershipOutput(
+        owner=owner,
+        owner_found=owner_found,
+        required_tags=list(policy.required_tags),
+        missing_tags=missing_tags,
+        required_tags_present=not missing_tags,
+        is_compliant=owner_found and not missing_tags,
+        missing_metadata=missing_metadata,
+    )
+</file>
+
+<file path="backend/app/agents/variance_agent.py">
+"""Variance Agent.
+
+One responsibility: calculate absolute and percentage variance and classify
+its severity with the configured deterministic bands.
+"""
+
+from __future__ import annotations
+
+from app.config import FinOpsPolicy
+from app.models.agent_outputs import VarianceOutput
+from app.models.cost_event import CostEvent
+
+AGENT_NAME = "Variance Agent"
+
+
+def run_variance_analysis(event: CostEvent, policy: FinOpsPolicy) -> VarianceOutput:
+    """Calculate variance metrics for an already validated cost event."""
+    baseline = round(event.baseline_cost, 2)
+    current = round(event.current_cost, 2)
+    absolute_variance = round(current - baseline, 2)
+
+    if baseline > 0:
+        percentage_variance = round((absolute_variance / baseline) * 100, 2)
+    else:  # Defensive: the Cost Intake Agent rejects a zero baseline.
+        percentage_variance = 0.0
+
+    if absolute_variance > 0:
+        direction = "INCREASE"
+    elif absolute_variance < 0:
+        direction = "DECREASE"
+    else:
+        direction = "FLAT"
+
+    return VarianceOutput(
+        baseline_cost=baseline,
+        current_cost=current,
+        absolute_variance=absolute_variance,
+        percentage_variance=percentage_variance,
+        direction=direction,
+        severity=policy.severity_for(percentage_variance),  # type: ignore[arg-type]
+        thresholds={
+            "medium_variance_percent": policy.medium_variance_percent,
+            "high_variance_percent": policy.high_variance_percent,
+        },
+    )
+</file>
+
+<file path="backend/app/models/agent_outputs.py">
+"""Structured contracts exchanged by the AA014 agents."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+ActionType = Literal[
+    "NO_ACTION",
+    "OWNER_REVIEW",
+    "INVESTIGATE_SPIKE",
+    "TAGGING_FIX",
+    "BUDGET_ESCALATION",
+]
+
+Severity = Literal["LOW", "MEDIUM", "HIGH"]
+
+# Actions are always reported in this fixed order so that identical inputs
+# produce identical output.  The order is a reporting order only: it does not
+# give one rule priority over another.
+ACTION_ORDER: tuple[ActionType, ...] = (
+    "TAGGING_FIX",
+    "BUDGET_ESCALATION",
+    "INVESTIGATE_SPIKE",
+    "OWNER_REVIEW",
+    "NO_ACTION",
+)
+
+
+class ValidationOutput(BaseModel):
+    """Result of the Cost Intake Agent."""
+
+    is_valid: bool
+    errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    checked_fields: list[str] = Field(default_factory=list)
+    period_days: int | None = None
+
+
+class VarianceOutput(BaseModel):
+    """Result of the Variance Agent."""
+
+    baseline_cost: float
+    current_cost: float
+    absolute_variance: float
+    percentage_variance: float
+    direction: Literal["INCREASE", "DECREASE", "FLAT"]
+    severity: Severity
+    thresholds: dict[str, float] = Field(default_factory=dict)
+
+
+class OwnershipOutput(BaseModel):
+    """Result of the Ownership & Tagging Agent."""
+
+    owner: str | None = None
+    owner_found: bool
+    required_tags: list[str] = Field(default_factory=list)
+    missing_tags: list[str] = Field(default_factory=list)
+    required_tags_present: bool
+    is_compliant: bool
+    missing_metadata: list[str] = Field(
+        default_factory=list, description="Human readable list of gaps."
+    )
+
+
+class BudgetChangeOutput(BaseModel):
+    """Result of the Budget & Change Agent."""
+
+    budget_threshold: float
+    current_cost: float
+    budget_breached: bool
+    budget_excess: float
+    budget_utilisation_percent: float
+    planned_change: bool
+    change_reference: str | None = None
+    change_note: str | None = None
+    change_status: Literal["APPROVED_CHANGE_RECORDED", "NO_CHANGE_RECORDED"] = (
+        "NO_CHANGE_RECORDED"
+    )
+
+
+class RuleEvaluation(BaseModel):
+    """Outcome of one deterministic rule. Every rule is evaluated."""
+
+    rule_id: str
+    description: str
+    triggered: bool
+    action: ActionType
+    reason: str = ""
+
+
+class EvidenceItem(BaseModel):
+    """One grounded fact taken from an agent output."""
+
+    source_agent: str
+    metric: str
+    value: str
+    detail: str = ""
+
+
+class DecisionOutput(BaseModel):
+    """Structured recommendation from the FinOps Decision Agent."""
+
+    decision_status: Literal["RECOMMENDED", "INVALID_INPUT", "INCOMPLETE"] = (
+        "RECOMMENDED"
+    )
+    is_actionable: bool = True
+    actions: list[ActionType] = Field(default_factory=list)
+    triggered_rules: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    evidence: list[EvidenceItem] = Field(default_factory=list)
+    rule_evaluations: list[RuleEvaluation] = Field(default_factory=list)
+    priority: Severity = "LOW"
+    score: int = Field(default=0, ge=0, le=100)
+    guardrails: list[str] = Field(default_factory=list)
+    automated_shutdown: bool = False
+</file>
+
+<file path="backend/app/models/cost_event.py">
+"""Business input model for AA014 Cloud Cost Anomaly Review Intelligence."""
+
+from __future__ import annotations
+
+from datetime import date
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class CostEvent(BaseModel):
+    """One resource/subscription cost snapshot submitted for review.
+
+    This is the business input described in the Product Bible: resource
+    identity, cost period, baseline and current spend, budget threshold,
+    ownership/tags and a known planned-change indicator.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    resource_id: str = Field(min_length=1, description="Cloud resource identifier.")
+    resource_name: str = Field(min_length=1, description="Human readable name.")
+    resource_type: str = Field(
+        min_length=1, description="Resource family, for example Compute or Storage."
+    )
+    subscription_id: str | None = Field(
+        default=None, description="Subscription or billing account reference."
+    )
+    currency: str = Field(default="USD", min_length=3, max_length=3)
+
+    cost_period_start: date
+    cost_period_end: date
+
+    baseline_cost: float = Field(ge=0, description="Historical baseline for the period.")
+    current_cost: float = Field(ge=0, description="Current spend for the period.")
+    budget_threshold: float = Field(gt=0, description="Configured budget for the period.")
+
+    owner: str | None = Field(default=None, description="Accountable owner or team.")
+    tags: dict[str, str] = Field(
+        default_factory=dict, description="Cost-allocation metadata."
+    )
+
+    planned_change: bool = Field(
+        default=False,
+        description="True when an approved planned change covers this period.",
+    )
+    change_reference: str | None = Field(
+        default=None, description="Change record identifier, for example CHG-1042."
+    )
+    change_note: str | None = Field(
+        default=None, description="Short description of the planned change."
+    )
+
+    @field_validator("tags")
+    @classmethod
+    def _normalise_tags(cls, value: dict[str, str]) -> dict[str, str]:
+        normalised: dict[str, str] = {}
+        for key, raw_value in value.items():
+            clean_key = str(key).strip().lower()
+            if not clean_key:
+                continue
+            normalised[clean_key] = str(raw_value).strip()
+        return normalised
+
+    def period_days(self) -> int:
+        """Inclusive number of days in the cost period."""
+        return (self.cost_period_end - self.cost_period_start).days + 1
+</file>
+
+<file path="backend/app/models/workflow_context.py">
+"""Run-scoped shared workflow context for AA014."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.models.agent_outputs import (
+    BudgetChangeOutput,
+    DecisionOutput,
+    OwnershipOutput,
+    ValidationOutput,
+    VarianceOutput,
+)
+from app.models.cost_event import CostEvent
+from app.models.explanation import Explanation
+
+
+class AgentTrace(BaseModel):
+    """One recorded agent execution. Provides traceability in the UI and audit."""
+
+    step: int
+    agent: str
+    status: Literal["COMPLETED", "SKIPPED", "FAILED"]
+    summary: str = ""
+    output: dict[str, Any] | None = None
+    started_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    duration_ms: float = 0.0
+
+
+class WorkflowContext(BaseModel):
+    """Shared, run-scoped state. One instance per workflow, never global."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workflow_id: str
+    scenario_id: str | None = None
+    status: Literal["PENDING", "COMPLETED", "INVALID_INPUT", "FAILED"] = "PENDING"
+
+    # Original and validated input
+    cost_event: CostEvent
+    validated_event: CostEvent | None = None
+    validation_result: ValidationOutput | None = None
+
+    # Individual agent results
+    variance_metrics: VarianceOutput | None = None
+    ownership_status: OwnershipOutput | None = None
+
+    # Budget and change findings
+    budget_flags: BudgetChangeOutput | None = None
+    change_context: dict[str, Any] = Field(default_factory=dict)
+
+    # Workflow tracking
+    agent_outputs: list[AgentTrace] = Field(default_factory=list)
+    final_recommendation: DecisionOutput | None = None
+
+    explanation: Explanation | None = None
+    audit_reference: str | None = None
+    errors: list[str] = Field(default_factory=list)
+
+    submitted_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    completed_at: datetime | None = None
+
+    @property
+    def agent_sequence(self) -> list[str]:
+        return [trace.agent for trace in self.agent_outputs]
+</file>
+
+<file path="backend/app/services/context_builder.py">
+"""Context builder: turns a validated business input into a workflow context."""
+
+from __future__ import annotations
+
+from uuid import uuid4
+
+from app.models.cost_event import CostEvent
+from app.models.workflow_context import WorkflowContext
+
+
+def new_workflow_id() -> str:
+    return f"WF-{uuid4().hex[:8].upper()}"
+
+
+def build_context(
+    event: CostEvent,
+    scenario_id: str | None = None,
+    workflow_id: str | None = None,
+) -> WorkflowContext:
+    """Create the run-scoped shared workflow context for one execution."""
+    return WorkflowContext(
+        workflow_id=workflow_id or new_workflow_id(),
+        scenario_id=scenario_id,
+        cost_event=event,
+    )
+</file>
+
+<file path="backend/app/__init__.py">
+
+</file>
+
+<file path="backend/app/main.py">
+"""AA014 - Cloud Cost Anomaly Review Intelligence (FastAPI application)."""
+
+from __future__ import annotations
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.routes import router
+
+APP_VERSION = "1.1.0"
+
+app = FastAPI(
+    title="AA014 - Cloud Cost Anomaly Review Intelligence",
+    description=(
+        "Deterministic FinOps anomaly review: cost intake, variance, ownership "
+        "and tagging, budget and change checks, then a deterministic decision "
+        "with explanation and audit."
+    ),
+    version=APP_VERSION,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    ],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(router)
+
+
+@app.get("/", tags=["AA014"])
+def root() -> dict:
+    return {
+        "service": "AA014 Cloud Cost Anomaly Review Intelligence",
+        "version": APP_VERSION,
+        "docs": "/docs",
+        "api": "/api",
+    }
+
+
+@app.get("/health", tags=["AA014"])
+def health_check() -> dict:
+    return {"status": "healthy", "service": "aa014", "version": APP_VERSION}
+</file>
+
+<file path="backend/tests/__init__.py">
+
+</file>
+
+<file path="backend/tests/test_budget_change.py">
+from app.agents.budget_change_agent import build_change_context, run_budget_change_check
+
+
+def test_budget_breach_is_detected(policy, make_event):
+    event = make_event(current_cost=25_000, budget_threshold=20_000)
+    result = run_budget_change_check(event, policy)
+
+    assert result.budget_breached is True
+    assert result.budget_excess == 5_000
+    assert result.budget_utilisation_percent == 125.0
+
+
+def test_spend_equal_to_budget_is_not_a_breach(policy, make_event):
+    result = run_budget_change_check(
+        make_event(current_cost=20_000, budget_threshold=20_000), policy
+    )
+
+    assert result.budget_breached is False
+    assert result.budget_excess == 0
+    assert result.budget_utilisation_percent == 100.0
+
+
+def test_spend_within_budget(policy, make_event):
+    result = run_budget_change_check(
+        make_event(current_cost=15_000, budget_threshold=20_000), policy
+    )
+
+    assert result.budget_breached is False
+    assert result.budget_excess == 0
+    assert result.budget_utilisation_percent == 75.0
+
+
+def test_planned_change_context_is_structured(policy, make_event):
+    event = make_event(
+        planned_change=True,
+        change_reference="CHG-2001",
+        change_note="Approved resize",
+    )
+    result = run_budget_change_check(event, policy)
+    context = build_change_context(event, result)
+
+    assert result.planned_change is True
+    assert result.change_status == "APPROVED_CHANGE_RECORDED"
+    assert result.change_reference == "CHG-2001"
+    assert context["change_reference"] == "CHG-2001"
+    assert context["change_note"] == "Approved resize"
+    assert context["cost_period_start"] == "2026-11-01"
+
+
+def test_no_planned_change(policy, event):
+    result = run_budget_change_check(event, policy)
+
+    assert result.planned_change is False
+    assert result.change_status == "NO_CHANGE_RECORDED"
+    assert result.change_reference is None
+</file>
+
+<file path="backend/tests/test_context_builder.py">
+from app.services.context_builder import build_context
+
+
+def test_context_starts_empty(event):
+    context = build_context(event)
+
+    assert context.workflow_id.startswith("WF-")
+    assert context.status == "PENDING"
+    assert context.cost_event == event
+    assert context.validated_event is None
+    assert context.validation_result is None
+    assert context.variance_metrics is None
+    assert context.ownership_status is None
+    assert context.budget_flags is None
+    assert context.final_recommendation is None
+    assert context.audit_reference is None
+    assert context.agent_outputs == []
+    assert context.errors == []
+
+
+def test_workflow_ids_are_unique(event):
+    ids = {build_context(event).workflow_id for _ in range(50)}
+    assert len(ids) == 50
+
+
+def test_scenario_id_and_workflow_id_can_be_supplied(event):
+    context = build_context(event, scenario_id="A_TEST", workflow_id="WF-FIXED")
+
+    assert context.scenario_id == "A_TEST"
+    assert context.workflow_id == "WF-FIXED"
+</file>
+
+<file path="backend/tests/test_cost_event.py">
+from datetime import date
+
+import pytest
+from pydantic import ValidationError
+
+from app.models.cost_event import CostEvent
+from tests.conftest import build_event
+
+
+def test_valid_event_defaults():
+    event = build_event()
+    assert event.currency == "USD"
+    assert event.planned_change is False
+    assert event.period_days() == 30
+
+
+def test_tag_keys_are_normalised():
+    event = build_event(tags={" Environment ": "prod", "TEAM": " platform "})
+    assert event.tags == {"environment": "prod", "team": "platform"}
+
+
+def test_negative_cost_is_rejected():
+    with pytest.raises(ValidationError):
+        build_event(current_cost=-1)
+
+
+def test_zero_budget_is_rejected():
+    with pytest.raises(ValidationError):
+        build_event(budget_threshold=0)
+
+
+def test_unknown_field_is_rejected():
+    with pytest.raises(ValidationError):
+        CostEvent(**build_event().model_dump(), unknown_field="x")
+
+
+def test_invalid_date_type_is_rejected():
+    with pytest.raises(ValidationError):
+        build_event(cost_period_start="not-a-date")
+
+
+def test_period_days_is_inclusive():
+    event = build_event(
+        cost_period_start=date(2026, 11, 1), cost_period_end=date(2026, 11, 1)
+    )
+    assert event.period_days() == 1
+</file>
+
+<file path="backend/tests/test_cost_intake.py">
+from datetime import date
+
+import pytest
+
+from app.agents.cost_intake_agent import run_cost_intake
+from app.config import FinOpsPolicy
+from app.models.cost_event import CostEvent
+
+
+def test_valid_event_is_accepted(policy, event):
+    validated_event, validation = run_cost_intake(event, policy)
+
+    assert validation.is_valid is True
+    assert validation.errors == []
+    assert validation.period_days == 30
+    assert validated_event is not None
+    assert validated_event.resource_id == event.resource_id
+
+
+def test_reversed_cost_period_is_rejected(policy, make_event):
+    event = make_event(
+        cost_period_start=date(2026, 11, 30), cost_period_end=date(2026, 11, 1)
+    )
+    validated_event, validation = run_cost_intake(event, policy)
+
+    assert validation.is_valid is False
+    assert validated_event is None
+    assert any("cost_period_end" in message for message in validation.errors)
+
+
+def test_zero_baseline_is_rejected(policy, make_event):
+    validated_event, validation = run_cost_intake(make_event(baseline_cost=0), policy)
+
+    assert validation.is_valid is False
+    assert validated_event is None
+    assert any("baseline_cost" in message for message in validation.errors)
+
+
+def test_period_longer_than_policy_limit_is_rejected(policy, make_event):
+    event = make_event(
+        cost_period_start=date(2026, 10, 1), cost_period_end=date(2026, 11, 30)
+    )
+    _, validation = run_cost_intake(event, policy)
+
+    assert validation.is_valid is False
+    assert any("maximum accepted period" in message for message in validation.errors)
+
+
+def test_blank_resource_id_is_rejected(policy, event):
+    # Built around the Pydantic guard to prove the agent check is independent.
+    broken = event.model_copy(update={"resource_id": "   "})
+    _, validation = run_cost_intake(broken, policy)
+
+    assert validation.is_valid is False
+    assert any("resource_id" in message for message in validation.errors)
+
+
+def test_blank_owner_is_normalised_not_rejected(policy, make_event):
+    validated_event, validation = run_cost_intake(make_event(owner="   "), policy)
+
+    assert validation.is_valid is True
+    assert validated_event is not None
+    assert validated_event.owner is None
+
+
+def test_planned_change_without_reference_produces_warning(policy, make_event):
+    _, validation = run_cost_intake(make_event(planned_change=True), policy)
+
+    assert validation.is_valid is True
+    assert any("change_reference" in warning for warning in validation.warnings)
+
+
+def test_currency_is_upper_cased(policy, make_event):
+    validated_event, _ = run_cost_intake(make_event(currency="usd"), policy)
+    assert validated_event is not None
+    assert validated_event.currency == "USD"
+
+
+def test_intake_is_deterministic(policy, event):
+    first = run_cost_intake(event, policy)[1].model_dump()
+    second = run_cost_intake(event, policy)[1].model_dump()
+    assert first == second
+</file>
+
+<file path="backend/tests/test_finops_decision.py">
+from app.agents.finops_decision_agent import DECISION_RULES, run_finops_decision
+from app.config import FinOpsPolicy
+from app.models.agent_outputs import ACTION_ORDER
+from app.models.workflow_context import WorkflowContext
+from app.services.context_builder import build_context
+from tests.helpers import make_context
+
+
+def _decide(event, policy):
+    return run_finops_decision(make_context(event, policy), policy)
+
+
+def test_missing_owner_triggers_tagging_fix(policy, make_event):
+    decision = _decide(make_event(owner=None), policy)
+
+    assert decision.actions == ["TAGGING_FIX"]
+    assert "R01_OWNER_MISSING" in decision.triggered_rules
+    assert decision.decision_status == "RECOMMENDED"
+
+
+def test_missing_tags_triggers_tagging_fix(policy, make_event):
+    decision = _decide(make_event(tags={"environment": "production"}), policy)
+
+    assert decision.actions == ["TAGGING_FIX"]
+    assert "R02_REQUIRED_TAGS_MISSING" in decision.triggered_rules
+
+
+def test_budget_breach_triggers_escalation(policy, make_event):
+    decision = _decide(
+        make_event(
+            baseline_cost=12_000, current_cost=12_000, budget_threshold=11_000
+        ),
+        policy,
+    )
+
+    assert decision.actions == ["BUDGET_ESCALATION"]
+    assert decision.triggered_rules == ["R03_BUDGET_THRESHOLD_BREACH"]
+
+
+def test_large_unexplained_variance_triggers_investigation(policy, make_event):
+    decision = _decide(
+        make_event(baseline_cost=10_000, current_cost=18_000), policy
+    )
+
+    assert decision.actions == ["INVESTIGATE_SPIKE"]
+    assert decision.triggered_rules == ["R04_LARGE_UNEXPLAINED_VARIANCE"]
+
+
+def test_moderate_unexplained_variance_goes_to_owner(policy, make_event):
+    decision = _decide(
+        make_event(baseline_cost=10_000, current_cost=13_000), policy
+    )
+
+    assert decision.actions == ["OWNER_REVIEW"]
+    assert "R05_MODERATE_UNEXPLAINED_VARIANCE" in decision.triggered_rules
+
+
+def test_approved_change_explains_variance(policy, make_event):
+    decision = _decide(
+        make_event(
+            baseline_cost=10_000,
+            current_cost=12_000,
+            planned_change=True,
+            change_reference="CHG-1",
+        ),
+        policy,
+    )
+
+    assert decision.actions == ["OWNER_REVIEW"]
+    assert decision.triggered_rules == ["R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE"]
+    assert "R04_LARGE_UNEXPLAINED_VARIANCE" not in decision.triggered_rules
+    assert "R05_MODERATE_UNEXPLAINED_VARIANCE" not in decision.triggered_rules
+
+
+def test_approved_change_with_low_variance_leads_to_no_action(policy, make_event):
+    decision = _decide(
+        make_event(
+            baseline_cost=10_000,
+            current_cost=10_100,
+            planned_change=True,
+            change_reference="CHG-2",
+        ),
+        policy,
+    )
+
+    assert decision.actions == ["NO_ACTION"]
+    assert decision.triggered_rules == ["R07_NO_FINDINGS"]
+
+
+def test_simultaneous_findings_keep_every_rule_and_action(policy, make_event):
+    decision = _decide(
+        make_event(
+            baseline_cost=10_000,
+            current_cost=23_000,
+            budget_threshold=15_000,
+            owner=None,
+            tags={"environment": "production"},
+        ),
+        policy,
+    )
+
+    assert decision.actions == ["TAGGING_FIX", "BUDGET_ESCALATION", "INVESTIGATE_SPIKE"]
+    assert decision.triggered_rules == [
+        "R01_OWNER_MISSING",
+        "R02_REQUIRED_TAGS_MISSING",
+        "R03_BUDGET_THRESHOLD_BREACH",
+        "R04_LARGE_UNEXPLAINED_VARIANCE",
+    ]
+    assert len(decision.reasons) == 4
+    assert decision.priority == "HIGH"
+
+
+def test_budget_breach_and_explained_change_are_both_reported(policy, make_event):
+    decision = _decide(
+        make_event(
+            baseline_cost=10_000,
+            current_cost=12_500,
+            budget_threshold=11_000,
+            planned_change=True,
+            change_reference="CHG-3",
+        ),
+        policy,
+    )
+
+    assert decision.actions == ["BUDGET_ESCALATION", "OWNER_REVIEW"]
+    assert decision.triggered_rules == [
+        "R03_BUDGET_THRESHOLD_BREACH",
+        "R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE",
+    ]
+
+
+def test_every_rule_is_evaluated(policy, make_event):
+    decision = _decide(make_event(owner=None), policy)
+
+    evaluated_ids = [evaluation.rule_id for evaluation in decision.rule_evaluations]
+    assert evaluated_ids == [rule.rule_id for rule in DECISION_RULES]
+    assert len(decision.rule_evaluations) == len(DECISION_RULES)
+    triggered = [e for e in decision.rule_evaluations if e.triggered]
+    assert [e.rule_id for e in triggered] == decision.triggered_rules
+
+
+def test_actions_follow_the_fixed_reporting_order(policy, make_event):
+    decision = _decide(
+        make_event(
+            baseline_cost=10_000,
+            current_cost=20_000,
+            budget_threshold=12_000,
+            owner=None,
+            tags={},
+        ),
+        policy,
+    )
+    positions = [ACTION_ORDER.index(action) for action in decision.actions]
+    assert positions == sorted(positions)
+
+
+def test_invalid_input_produces_no_recommendation(policy, make_event):
+    decision = _decide(make_event(baseline_cost=0), policy)
+
+    assert decision.decision_status == "INVALID_INPUT"
+    assert decision.is_actionable is False
+    assert decision.actions == []
+    assert decision.triggered_rules == ["R00_INPUT_VALIDATION_FAILED"]
+    assert any("baseline_cost" in reason for reason in decision.reasons)
+
+
+def test_incomplete_context_produces_no_recommendation(policy, event):
+    context = make_context(event, policy)
+    context.variance_metrics = None
+
+    decision = run_finops_decision(context, policy)
+
+    assert decision.decision_status == "INCOMPLETE"
+    assert decision.actions == []
+    assert decision.triggered_rules == ["R90_WORKFLOW_INCOMPLETE"]
+    assert any("variance_metrics" in reason for reason in decision.reasons)
+
+
+def test_decision_is_deterministic(policy, make_event):
+    event = make_event(
+        baseline_cost=10_000,
+        current_cost=23_000,
+        budget_threshold=15_000,
+        owner=None,
+        tags={},
+    )
+    first = run_finops_decision(make_context(event, policy), policy).model_dump()
+    second = run_finops_decision(make_context(event, policy), policy).model_dump()
+
+    assert first == second
+
+
+def test_no_automated_resource_action(policy, make_event):
+    decision = _decide(
+        make_event(baseline_cost=10_000, current_cost=50_000, owner=None), policy
+    )
+
+    assert decision.automated_shutdown is False
+    assert all("never shuts down" in guardrail for guardrail in decision.guardrails[:1])
+    assert all("SHUTDOWN" not in action for action in decision.actions)
+
+
+def test_context_is_never_mutated_by_the_decision_agent(policy, event):
+    context = make_context(event, policy)
+    before: WorkflowContext = context.model_copy(deep=True)
+
+    run_finops_decision(context, policy)
+
+    assert context.model_dump() == before.model_dump()
+
+
+def test_evidence_only_contains_agent_facts(policy, make_event):
+    decision = _decide(make_event(owner=None), policy)
+    metrics = {item.metric for item in decision.evidence}
+
+    assert {
+        "Baseline cost",
+        "Current cost",
+        "Absolute variance",
+        "Percentage variance",
+        "Owner",
+        "Required tags",
+        "Budget threshold",
+        "Budget utilisation",
+        "Planned change",
+    } == metrics
+
+
+def test_custom_policy_changes_severity_band(make_event):
+    strict = FinOpsPolicy(medium_variance_percent=5, high_variance_percent=10)
+    decision = run_finops_decision(
+        make_context(make_event(baseline_cost=10_000, current_cost=13_000), strict),
+        strict,
+    )
+
+    assert decision.actions == ["INVESTIGATE_SPIKE"]
+</file>
+
+<file path="backend/tests/test_ownership_tagging.py">
+from app.agents.ownership_tagging_agent import run_ownership_check
+from app.config import FinOpsPolicy
+
+
+def test_complete_metadata_is_compliant(policy, event):
+    result = run_ownership_check(event, policy)
+
+    assert result.owner_found is True
+    assert result.required_tags_present is True
+    assert result.missing_tags == []
+    assert result.is_compliant is True
+
+
+def test_missing_owner_is_reported(policy, make_event):
+    result = run_ownership_check(make_event(owner=None), policy)
+
+    assert result.owner_found is False
+    assert result.is_compliant is False
+    assert "owner" in result.missing_metadata
+
+
+def test_missing_tags_are_listed(policy, make_event):
+    result = run_ownership_check(
+        make_event(tags={"environment": "production", "team": "platform"}),
+        policy,
+    )
+
+    assert result.required_tags_present is False
+    assert result.missing_tags == ["cost_center"]
+    assert result.missing_metadata == ["tag:cost_center"]
+
+
+def test_blank_tag_value_counts_as_missing(policy, make_event):
+    result = run_ownership_check(
+        make_event(
+            tags={"environment": "production", "team": "  ", "cost_center": "CC-1"}
+        ),
+        policy,
+    )
+
+    assert result.missing_tags == ["team"]
+
+
+def test_required_tags_come_from_policy(make_event):
+    custom = FinOpsPolicy(required_tags=["application", "owner_team"])
+    result = run_ownership_check(
+        make_event(tags={"application": "billing", "owner_team": "finops"}),
+        custom,
+    )
+
+    assert result.required_tags == ["application", "owner_team"]
+    assert result.is_compliant is True
+</file>
+
+<file path="backend/tests/test_variance.py">
+import pytest
+
+from app.agents.variance_agent import run_variance_analysis
+from app.config import FinOpsPolicy
+
+
+def test_variance_calculation(policy, make_event):
+    event = make_event(baseline_cost=100_000, current_cost=160_000)
+    result = run_variance_analysis(event, policy)
+
+    assert result.absolute_variance == 60_000
+    assert result.percentage_variance == 60.0
+    assert result.direction == "INCREASE"
+    assert result.severity == "HIGH"
+
+
+@pytest.mark.parametrize(
+    ("current_cost", "expected"),
+    [
+        (10_500, "LOW"),
+        (11_000, "LOW"),
+        (12_000, "MEDIUM"),
+        (14_999, "MEDIUM"),
+        (15_000, "HIGH"),
+    ],
+)
+def test_severity_bands(policy, make_event, current_cost, expected):
+    result = run_variance_analysis(
+        make_event(baseline_cost=10_000, current_cost=current_cost), policy
+    )
+    assert result.severity == expected
+
+
+def test_decrease_is_reported_but_not_a_spike(policy, make_event):
+    result = run_variance_analysis(
+        make_event(baseline_cost=10_000, current_cost=4_000), policy
+    )
+
+    assert result.absolute_variance == -6_000
+    assert result.percentage_variance == -60.0
+    assert result.direction == "DECREASE"
+    assert result.severity == "HIGH"
+
+
+def test_flat_variance(policy, make_event):
+    result = run_variance_analysis(
+        make_event(baseline_cost=10_000, current_cost=10_000), policy
+    )
+
+    assert result.absolute_variance == 0
+    assert result.percentage_variance == 0.0
+    assert result.direction == "FLAT"
+    assert result.severity == "LOW"
+
+
+def test_thresholds_are_configurable(make_event):
+    strict = FinOpsPolicy(medium_variance_percent=10, high_variance_percent=25)
+    result = run_variance_analysis(
+        make_event(baseline_cost=10_000, current_cost=12_000), strict
+    )
+
+    assert result.severity == "MEDIUM"
+    assert result.thresholds == {
+        "medium_variance_percent": 10.0,
+        "high_variance_percent": 25.0,
+    }
+
+
+def test_invalid_threshold_order_is_rejected():
+    with pytest.raises(ValueError):
+        FinOpsPolicy(medium_variance_percent=50, high_variance_percent=10)
+</file>
+
+<file path="backend/.gitignore">
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Node
+node_modules/
+dist/
+.npm/
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+</file>
+
+<file path="backend/requirements.txt">
+# AA014 Cloud Cost Anomaly Review Intelligence - backend dependencies
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+pydantic>=2.9,<3.0
+httpx>=0.27,<1.0
+pytest>=8.0,<9.0
+</file>
+
+</files>

@@ -1,0 +1,233 @@
+# AA014 - Cloud Cost Anomaly Review Intelligence
+
+Deterministic Agentic AI MVP for Cloud FinOps (RealRails Batch 2, Phase 1.1).
+
+A cost snapshot enters the system, five domain agents produce structured
+findings, a deterministic decision engine evaluates every business rule, and
+the workflow returns all applicable recommendations with grounded evidence and
+an audit record.
+
+```text
+Business input (cost snapshot)
+  -> Cost Intake Agent (validation + normalisation)
+  -> Variance Agent (absolute / percentage variance, severity band)
+  -> Ownership & Tagging Agent (owner + required cost-allocation tags)
+  -> Budget & Change Agent (budget breach + planned-change context)
+  -> FinOps Decision Agent (deterministic rules, all actions kept)
+  -> Explanation + evidence
+  -> Audit record
+  -> React UI
+```
+
+## Stack
+
+- Backend: Python 3.11+, FastAPI, Pydantic v2, pytest
+- Frontend: React 18, Vite 5, TypeScript
+- Storage: in-memory workflow and audit stores (MVP only)
+- No LangGraph, no LLM, no RAG, no vector store, no cloud integration
+
+## Setup
+
+### Backend
+
+```bash
+cd backend
+python -m venv .venv
+# Windows (Git Bash)
+./.venv/Scripts/python.exe -m pip install -r requirements.txt
+# macOS / Linux
+# source .venv/bin/activate && pip install -r requirements.txt
+```
+
+Run the API:
+
+```bash
+cd backend
+./.venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+- API: http://127.0.0.1:8000
+- Swagger: http://127.0.0.1:8000/docs
+- Health: http://127.0.0.1:8000/health
+
+Run the tests (96 tests):
+
+```bash
+cd backend
+./.venv/Scripts/python.exe -m pytest
+```
+
+### Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+- UI: http://127.0.0.1:5173
+- The dev server proxies `/api` and `/health` to `http://127.0.0.1:8000`.
+
+Production build check: `npm run build`.
+
+## API endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | Service health |
+| GET | `/api/policy` | Active deterministic policy (bands, required tags) |
+| GET | `/api/anomalies` | Seeded anomalies with historical spend |
+| GET | `/api/anomalies/{resource_id}` | One anomaly |
+| GET | `/api/scenarios` | Seeded sample scenarios |
+| POST | `/api/scenarios/{scenario_id}/run` | Run a sample scenario through the workflow |
+| POST | `/api/workflows` | Submit a cost event, run the workflow, return the context |
+| GET | `/api/workflows` | Recent workflow summaries |
+| GET | `/api/workflows/{workflow_id}` | Full workflow context |
+| GET | `/api/audit` | Audit records (newest first) |
+| GET | `/api/audit/{audit_id}` | One audit record |
+
+Example: run the simultaneous-findings scenario.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/scenarios/D_SIMULTANEOUS_FINDINGS/run
+```
+
+Example: submit a custom cost event.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/workflows \
+  -H "Content-Type: application/json" \
+  -d '{
+    "resource_id": "res-demo-1",
+    "resource_name": "demo-vm",
+    "resource_type": "Compute",
+    "cost_period_start": "2026-11-01",
+    "cost_period_end": "2026-11-30",
+    "baseline_cost": 10000,
+    "current_cost": 18000,
+    "budget_threshold": 12000,
+    "owner": null,
+    "tags": {"environment": "production"},
+    "planned_change": false
+  }'
+```
+
+## Agents
+
+| Agent | File | Responsibility | Output |
+|---|---|---|---|
+| Cost Intake Agent | `app/agents/cost_intake_agent.py` | Validate identifiers, cost period, numbers and baseline; normalise text fields | `ValidationOutput`, `validated_event` |
+| Variance Agent | `app/agents/variance_agent.py` | Absolute and percentage variance, direction, severity band from policy | `VarianceOutput` |
+| Ownership & Tagging Agent | `app/agents/ownership_tagging_agent.py` | Owner and required tag checks | `OwnershipOutput` |
+| Budget & Change Agent | `app/agents/budget_change_agent.py` | Budget breach, utilisation, planned-change context | `BudgetChangeOutput`, `change_context` |
+| FinOps Decision Agent | `app/agents/finops_decision_agent.py` | Evaluate every rule independently, keep every action | `DecisionOutput` |
+
+## Deterministic rules
+
+| Rule | Condition | Action |
+|---|---|---|
+| `R01_OWNER_MISSING` | No owner recorded | `TAGGING_FIX` |
+| `R02_REQUIRED_TAGS_MISSING` | Required tag missing | `TAGGING_FIX` |
+| `R03_BUDGET_THRESHOLD_BREACH` | Current spend > budget | `BUDGET_ESCALATION` |
+| `R04_LARGE_UNEXPLAINED_VARIANCE` | Increase >= HIGH band, no approved change | `INVESTIGATE_SPIKE` |
+| `R05_MODERATE_UNEXPLAINED_VARIANCE` | Increase in MEDIUM band, no approved change | `OWNER_REVIEW` |
+| `R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE` | Increase in MEDIUM/HIGH band with approved change | `OWNER_REVIEW` |
+| `R07_NO_FINDINGS` | No other rule triggered, input valid | `NO_ACTION` |
+| `R00_INPUT_VALIDATION_FAILED` | Validation failed | none (no actionable recommendation) |
+| `R90_WORKFLOW_INCOMPLETE` | An agent output is missing | none (no actionable recommendation) |
+
+There is no priority hierarchy. Every rule runs, no rule suppresses another,
+and all triggered rules and actions stay in the output. Actions are reported in
+a fixed order (`TAGGING_FIX`, `BUDGET_ESCALATION`, `INVESTIGATE_SPIKE`,
+`OWNER_REVIEW`, `NO_ACTION`) so identical input produces identical output.
+
+Guardrails: the system never shuts down, resizes or stops a resource, and has no
+billing or financial authority.
+
+## Sample scenarios
+
+| Scenario | Condition | Expected actions |
+|---|---|---|
+| A `A_EXPECTED_GROWTH` | +20%, approved change `CHG-1042` | `OWNER_REVIEW` |
+| B `B_UNEXPLAINED_SPIKE` | +80%, no recorded change | `INVESTIGATE_SPIKE` |
+| C `C_BUDGET_BREACH` | +15%, spend above budget | `BUDGET_ESCALATION` |
+| D `D_SIMULTANEOUS_FINDINGS` | No owner, missing tags, budget breach, +130% unexplained | `TAGGING_FIX`, `BUDGET_ESCALATION`, `INVESTIGATE_SPIKE` |
+| E `E_NO_ACTION` | +2.67%, complete metadata, within budget | `NO_ACTION` |
+| F `F_MODERATE_UNEXPLAINED` | +37.5%, no recorded change | `OWNER_REVIEW` |
+
+## Project structure
+
+```text
+backend/
+  app/
+    main.py                    FastAPI app, CORS, health
+    config.py                  configurable FinOpsPolicy (thresholds, tags)
+    api/routes.py              HTTP endpoints
+    agents/                    five domain agents
+    models/                    cost event, agent outputs, context, explanation, audit, catalogue
+    services/
+      context_builder.py       run-scoped WorkflowContext
+      workflow_orchestrator.py sequencing, error handling
+      explanation_service.py   grounded explanation
+      evidence.py              evidence from agent outputs
+      audit_service.py         audit record builder
+      stores.py                in-memory workflow and audit stores
+      sample_data.py           seeded anomalies and scenarios
+  tests/                       96 pytest tests
+  requirements.txt
+frontend/
+  src/
+    App.tsx                    shell and data loading
+    api.ts                     typed API client
+    types.ts                   shared types
+    components/                anomaly list, detail, trend, ownership, budget,
+                               review result, event form, audit trail
+  vite.config.ts               dev proxy to the backend
+```
+
+## Configuration
+
+Environment variables (read at process start):
+
+- `AA014_MEDIUM_VARIANCE_PERCENT` (default `20`)
+- `AA014_HIGH_VARIANCE_PERCENT` (default `50`)
+- `AA014_MAX_PERIOD_DAYS` (default `31`)
+- `AA014_REQUIRED_TAGS` (default `environment,team,cost_center`)
+
+The active policy is visible at `GET /api/policy`.
+
+## Assumptions
+
+The Product Bible does not fix numeric bands or several edge cases. These
+decisions are documented in code:
+
+1. Severity bands are 20% and 50% (kept from the existing project code) and are
+   configurable. Severity uses the absolute size of the change; direction is
+   reported separately and only increases trigger anomaly rules.
+2. An approved planned change is represented by `planned_change = true`.
+   `change_reference` is optional supporting evidence; when it is absent the
+   explanation reports that limitation.
+3. A missing owner or a missing tag is a business finding, not invalid input.
+   It must still produce a recommendation (`TAGGING_FIX`).
+4. Budget breach is strict: spend must be greater than the threshold.
+5. Moderate unexplained growth (`R05`) is routed to `OWNER_REVIEW`, because the
+   Product Bible names only "large unexplained variance" for investigation.
+   This keeps small valid changes at `NO_ACTION`.
+6. `baseline_cost` must be greater than zero, otherwise percentage variance
+   cannot be calculated and the input is rejected.
+7. Cost periods longer than 31 days are rejected; the MVP reviews monthly
+   snapshots.
+8. Invalid or incomplete workflows return no action list. A "reliable looking"
+   recommendation is never produced from bad data.
+
+## Known limitations
+
+- In-memory stores: workflows and audit records are lost on restart.
+- No authentication; single local analyst.
+- Seeded data only; no cloud billing integration.
+- Severity bands and the priority score are configuration and heuristics, not
+  financial forecasts.
+- The MVP does not model currency conversion, credits, discounts or commitment
+  accounting.
+- Future phases (LangGraph routing, controlled LLM summaries) are out of scope
+  for Phase 1.1.
