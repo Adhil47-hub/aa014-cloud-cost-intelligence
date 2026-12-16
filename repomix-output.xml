@@ -109,6 +109,8 @@ frontend/
     main.tsx
     styles.css
     types.ts
+  tests/
+    workflow-console.test.mjs
   index.html
   package.json
   tsconfig.json
@@ -120,671 +122,327 @@ README.md
 <files>
 This section contains the contents of the repository's files.
 
-<file path="frontend/src/components/WorkflowConsole.tsx">
-import type { FinOpsPolicy, WorkflowContext } from "../types";
-import { formatDateTime, formatMoney, formatSignedPercent } from "./ui";
+<file path="frontend/tests/workflow-console.test.mjs">
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
 
-interface AgentInfo {
-  name: string;
-  responsibility: string;
-  reads: string[];
-  writes: string[];
-}
+import { build } from "esbuild";
 
-// Names match the AGENT_NAME constants in backend/app/agents/*.
-const AGENTS: AgentInfo[] = [
-  {
-    name: "Cost Intake Agent",
-    responsibility:
-      "Validates and normalises the cost event: identifiers, cost period, baseline and numeric fields.",
-    reads: ["cost_event"],
-    writes: ["validated_event", "validation_result"],
-  },
-  {
-    name: "Variance Agent",
-    responsibility:
-      "Calculates the absolute and percentage variance and assigns the severity band from the active policy.",
-    reads: ["validated_event"],
-    writes: ["variance_metrics"],
-  },
-  {
-    name: "Ownership & Tagging Agent",
-    responsibility:
-      "Checks that the resource has a recorded owner and every required cost-allocation tag.",
-    reads: ["validated_event"],
-    writes: ["ownership_status"],
-  },
-  {
-    name: "Budget & Change Agent",
-    responsibility:
-      "Compares current spend with the budget threshold and records the known planned-change context.",
-    reads: ["validated_event"],
-    writes: ["budget_flags", "change_context"],
-  },
-  {
-    name: "FinOps Decision Agent",
-    responsibility:
-      "Evaluates every deterministic rule independently and keeps all applicable actions with evidence, priority and score.",
-    reads: [
-      "validation_result",
-      "variance_metrics",
-      "ownership_status",
-      "budget_flags",
-    ],
-    writes: ["final_recommendation"],
-  },
-];
+const root = path.resolve(import.meta.dirname, "..");
+const outdir = await mkdtemp(path.join(tmpdir(), "aa014-console-test-"));
+const outfile = path.join(outdir, "render.cjs");
 
-const DECISION_AGENT_NAME = "FinOps Decision Agent";
+// Bundle the console with the already installed esbuild and react-dom/server.
+// No new test dependency is needed.
+await build({
+  stdin: {
+    contents: `
+      import React from "react";
+      import { renderToStaticMarkup } from "react-dom/server";
+      import { WorkflowConsole } from "./src/components/WorkflowConsole.tsx";
 
-// One entry per field of WorkflowContext (backend/app/models/workflow_context.py).
-const CONTEXT_FIELDS: { field: string; writer: string }[] = [
-  { field: "workflow_id", writer: "Context Builder" },
-  { field: "scenario_id", writer: "Context Builder" },
-  { field: "status", writer: "Orchestrator" },
-  { field: "cost_event", writer: "Context Builder" },
-  { field: "validated_event", writer: "Cost Intake Agent" },
-  { field: "validation_result", writer: "Cost Intake Agent" },
-  { field: "variance_metrics", writer: "Variance Agent" },
-  { field: "ownership_status", writer: "Ownership & Tagging Agent" },
-  { field: "budget_flags", writer: "Budget & Change Agent" },
-  { field: "change_context", writer: "Budget & Change Agent" },
-  { field: "agent_outputs", writer: "Orchestrator" },
-  { field: "final_recommendation", writer: "FinOps Decision Agent" },
-  { field: "explanation", writer: "Explanation service" },
-  { field: "audit_reference", writer: "Audit service" },
-  { field: "errors", writer: "Orchestrator" },
-  { field: "submitted_at", writer: "Context Builder" },
-  { field: "completed_at", writer: "Orchestrator" },
-];
-
-interface ContextCell {
-  state: "set" | "empty";
-  value: string;
-}
-
-function setValue(value: string): ContextCell {
-  return { state: "set", value };
-}
-
-function emptyValue(value: string): ContextCell {
-  return { state: "empty", value };
-}
-
-function asArray<T>(value: T[] | null | undefined): T[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function safeMoney(value: unknown, currency: string): string {
-  return typeof value === "number" && Number.isFinite(value)
-    ? formatMoney(value, currency)
-    : "—";
-}
-
-function safePercent(value: unknown): string {
-  return typeof value === "number" && Number.isFinite(value)
-    ? formatSignedPercent(value)
-    : "—";
-}
-
-function safeDateTime(value: unknown): string {
-  return typeof value === "string" && !Number.isNaN(Date.parse(value))
-    ? formatDateTime(value)
-    : "—";
-}
-
-function contextCell(field: string, workflow: WorkflowContext): ContextCell {
-  const costEvent = workflow.cost_event;
-  const currency = costEvent?.currency ?? "";
-  switch (field) {
-    case "workflow_id":
-      return setValue(workflow.workflow_id || "not set");
-    case "scenario_id":
-      return workflow.scenario_id
-        ? setValue(workflow.scenario_id)
-        : emptyValue("not a seeded scenario");
-    case "status":
-      return setValue(workflow.status || "unknown");
-    case "cost_event": {
-      if (!costEvent) {
-        return emptyValue("not set");
-      }
-      return setValue(
-        `${costEvent.resource_name ?? "unknown resource"} (${costEvent.resource_id ?? "no id"}) · ${costEvent.cost_period_start ?? "—"} to ${costEvent.cost_period_end ?? "—"}`,
-      );
-    }
-    case "validated_event":
-      return workflow.validated_event
-        ? setValue("normalised copy of the cost event")
-        : emptyValue("not set");
-    case "validation_result": {
-      const validation = workflow.validation_result;
-      if (!validation) {
-        return emptyValue("not set");
-      }
-      return setValue(
-        validation.is_valid
-          ? `valid · ${validation.period_days ?? "—"}-day cost period`
-          : `rejected · ${asArray(validation.errors).length} validation error(s)`,
-      );
-    }
-    case "variance_metrics": {
-      const variance = workflow.variance_metrics;
-      return variance
-        ? setValue(
-            `${variance.direction ?? "UNKNOWN"} ${safePercent(variance.percentage_variance)} · severity ${variance.severity ?? "UNKNOWN"}`,
-          )
-        : emptyValue("not set");
-    }
-    case "ownership_status": {
-      const ownership = workflow.ownership_status;
-      if (!ownership) {
-        return emptyValue("not set");
-      }
-      return setValue(
-        ownership.is_compliant
-          ? "owner found · all required tags present"
-          : `gaps: ${asArray(ownership.missing_metadata).join(", ") || "unknown"}`,
-      );
-    }
-    case "budget_flags": {
-      const budget = workflow.budget_flags;
-      if (!budget) {
-        return emptyValue("not set");
-      }
-      const utilisation =
-        typeof budget.budget_utilisation_percent === "number" &&
-        Number.isFinite(budget.budget_utilisation_percent)
-          ? `${budget.budget_utilisation_percent.toFixed(2)}% utilisation`
-          : "utilisation not set";
-      return setValue(
-        `${budget.budget_breached ? `breached by ${safeMoney(budget.budget_excess, currency)}` : "within budget"} · ${utilisation}`,
-      );
-    }
-    case "change_context": {
-      const count = Object.keys(workflow.change_context ?? {}).length;
-      return count > 0
-        ? setValue(`${count} fields recorded`)
-        : emptyValue("not set");
-    }
-    case "agent_outputs": {
-      const outputs = asArray(workflow.agent_outputs).filter(
-        (trace) => trace?.agent !== undefined,
-      );
-      return outputs.length > 0
-        ? setValue(
-            `${outputs.length} trace(s): ${outputs.map((trace) => trace.agent ?? "unknown agent").join(" → ")}`,
-          )
-        : emptyValue("not started");
-    }
-    case "final_recommendation": {
-      const decision = workflow.final_recommendation;
-      if (!decision) {
-        return emptyValue("not set");
-      }
-      const actions = asArray(decision.actions);
-      return setValue(
-        `${actions.join(", ") || "no action"} · ${decision.decision_status ?? "unknown"} · priority ${decision.priority ?? "—"} · score ${decision.score ?? "—"}`,
-      );
-    }
-    case "explanation":
-      return workflow.explanation?.headline
-        ? setValue(workflow.explanation.headline)
-        : emptyValue("not set");
-    case "audit_reference":
-      return workflow.audit_reference
-        ? setValue(workflow.audit_reference)
-        : emptyValue("not recorded");
-    case "errors": {
-      const errors = asArray(workflow.errors);
-      return errors.length > 0
-        ? setValue(
-            `${errors.length} error(s): ${errors.join(" | ")}`,
-          )
-        : emptyValue("none");
-    }
-    case "submitted_at":
-      return setValue(safeDateTime(workflow.submitted_at));
-    case "completed_at":
-      return workflow.completed_at
-        ? setValue(safeDateTime(workflow.completed_at))
-        : emptyValue("not set");
-    default:
-      return emptyValue("—");
-  }
-}
-
-function inputFacts(
-  agentName: string,
-  workflow: WorkflowContext,
-  policy: FinOpsPolicy | null,
-): string[] {
-  const event = workflow.validated_event ?? workflow.cost_event;
-  const currency = workflow.cost_event?.currency ?? "";
-  if (!event) {
-    return ["No cost event is available in the workflow context."];
-  }
-  switch (agentName) {
-    case "Cost Intake Agent": {
-      const input = workflow.cost_event;
-      if (!input) {
-        return ["cost_event is missing from the workflow context."];
-      }
-      return [
-        `cost_event.resource_id: ${input.resource_id ?? "missing"} (${input.resource_type ?? "unknown type"})`,
-        `cost_event period: ${input.cost_period_start ?? "—"} to ${input.cost_period_end ?? "—"}`,
-        `cost_event.baseline_cost: ${safeMoney(input.baseline_cost, currency)}`,
-        `cost_event.current_cost: ${safeMoney(input.current_cost, currency)}`,
-        `cost_event.budget_threshold: ${safeMoney(input.budget_threshold, currency)}`,
-        `cost_event.planned_change: ${input.planned_change ? "yes" : "no"}${
-          input.change_reference ? ` (${input.change_reference})` : ""
-        }`,
-        `cost_event.owner: ${input.owner ?? "missing"}; tags present: ${Object.keys(input.tags ?? {}).length}`,
-      ];
-    }
-    case "Variance Agent": {
-      const bands = workflow.variance_metrics?.thresholds;
-      const medium =
-        bands?.medium_variance_percent ?? policy?.medium_variance_percent;
-      const high = bands?.high_variance_percent ?? policy?.high_variance_percent;
-      return [
-        `validated_event.baseline_cost: ${safeMoney(event.baseline_cost, currency)}`,
-        `validated_event.current_cost: ${safeMoney(event.current_cost, currency)}`,
-        `policy bands: MEDIUM ≥ ${medium ?? "—"}%, HIGH ≥ ${high ?? "—"}%`,
-      ];
-    }
-    case "Ownership & Tagging Agent": {
-      const required =
-        workflow.ownership_status?.required_tags ?? policy?.required_tags ?? [];
-      const tags = Object.entries(event.tags ?? {});
-      return [
-        `validated_event.owner: ${event.owner ?? "missing"}`,
-        `validated_event.tags: ${
-          tags.length === 0
-            ? "none"
-            : tags.map(([key, value]) => `${key}=${value}`).join(", ")
-        }`,
-        `policy required_tags: ${asArray(required).join(", ") || "none"}`,
-      ];
-    }
-    case "Budget & Change Agent":
-      return [
-        `validated_event.current_cost: ${safeMoney(event.current_cost, currency)}`,
-        `validated_event.budget_threshold: ${safeMoney(event.budget_threshold, currency)}`,
-        `validated_event.planned_change: ${event.planned_change ? "yes" : "no"}; change_reference: ${event.change_reference ?? "none"}`,
-      ];
-    case "FinOps Decision Agent": {
-      const validation = workflow.validation_result;
-      const variance = workflow.variance_metrics;
-      const ownership = workflow.ownership_status;
-      const budget = workflow.budget_flags;
-      const facts: string[] = [
-        `validation_result: ${
-          validation ? (validation.is_valid ? "valid" : "rejected") : "missing"
-        }`,
-      ];
-      if (variance) {
-        facts.push(
-          `variance_metrics: ${variance.direction ?? "UNKNOWN"} ${safePercent(variance.percentage_variance)} · ${variance.severity ?? "UNKNOWN"}`,
+      export function render(workflow, policy) {
+        return renderToStaticMarkup(
+          React.createElement(WorkflowConsole, { workflow, policy }),
         );
       }
-      if (ownership) {
-        facts.push(
-          `ownership_status: ${
-            ownership.is_compliant
-              ? "compliant"
-              : `gaps (${asArray(ownership.missing_metadata).join(", ") || "unknown"})`
-          }`,
-        );
-      }
-      if (budget) {
-        facts.push(
-          `budget_flags: ${
-            budget.budget_breached
-              ? `breached by ${safeMoney(budget.budget_excess, currency)}`
-              : "within budget"
-          }; planned change: ${budget.planned_change ? "yes" : "no"}`,
-        );
-      }
-      return facts;
-    }
-    default:
-      return [];
-  }
-}
+    `,
+    resolveDir: root,
+    loader: "tsx",
+  },
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  jsx: "automatic",
+  outfile,
+  logLevel: "silent",
+});
 
-type FlowState = "done" | "skipped" | "idle";
+const { render } = createRequire(import.meta.url)(outfile);
 
-interface FlowStage {
-  title: string;
-  detail: string;
-  state: FlowState;
-}
+after(async () => {
+  await rm(outdir, { recursive: true, force: true });
+});
 
-const FLOW_BADGE: Record<FlowState, { label: string; className: string }> = {
-  done: { label: "completed", className: "tag-ok" },
-  skipped: { label: "not executed", className: "severity-medium" },
-  idle: { label: "waiting", className: "neutral" },
+const policy = {
+  required_tags: ["environment", "team", "cost_center"],
+  medium_variance_percent: 20,
+  high_variance_percent: 50,
+  max_period_days: 31,
+  allow_automated_resource_shutdown: false,
 };
 
-function buildFlow(
-  workflow: WorkflowContext | null,
-  populatedContextFields: number,
-): FlowStage[] {
-  if (!workflow) {
-    return [
-      {
-        title: "Business input",
-        detail:
-          "Select a seeded anomaly and press “Run anomaly review”, or submit a cost event below.",
-        state: "idle",
-      },
-      {
-        title: "Context builder",
-        detail: "Creates one shared workflow context with a new workflow ID.",
-        state: "idle",
-      },
-      {
-        title: "Run-scoped shared workflow context",
-        detail: `Holds the input, agent outputs, decision, explanation and audit reference for this run only (${CONTEXT_FIELDS.length} fields, not permanent memory).`,
-        state: "idle",
-      },
-      {
-        title: "Domain agents",
-        detail:
-          "Cost Intake → Variance → Ownership & Tagging → Budget & Change. They run in this order and share the same context.",
-        state: "idle",
-      },
-      {
-        title: "Rules, scoring and evidence",
-        detail:
-          "The FinOps Decision Agent evaluates every rule independently. No rule suppresses another.",
-        state: "idle",
-      },
-      {
-        title: "Decision / recommendation",
-        detail:
-          "The FinOps Decision Agent returns all applicable actions with priority, score and evidence.",
-        state: "idle",
-      },
-      {
-        title: "Explanation",
-        detail:
-          "Built from the workflow context only. It never adds evidence that the agents did not produce.",
-        state: "idle",
-      },
-      {
-        title: "Audit",
-        detail:
-          "An in-memory audit record stores the input, agent sequence, outputs, rules and final actions.",
-        state: "idle",
-      },
-    ];
+const costEvent = {
+  resource_id: "res-test-1",
+  resource_name: "test-vm",
+  resource_type: "Compute",
+  subscription_id: null,
+  currency: "USD",
+  cost_period_start: "2026-11-01",
+  cost_period_end: "2026-11-30",
+  baseline_cost: 10000,
+  current_cost: 18000,
+  budget_threshold: 12000,
+  owner: "team-a",
+  tags: { environment: "prod", team: "a", cost_center: "cc1" },
+  planned_change: false,
+  change_reference: null,
+  change_note: null,
+};
+
+const DOMAIN_AGENTS = [
+  "Cost Intake Agent",
+  "Variance Agent",
+  "Ownership & Tagging Agent",
+  "Budget & Change Agent",
+];
+
+function trace(step, agent, status) {
+  return {
+    step,
+    agent,
+    status,
+    summary: `${agent} ${status.toLowerCase()}.`,
+    output: null,
+    started_at: "2026-11-30T10:00:00Z",
+    duration_ms: 1.5,
+  };
+}
+
+function makeWorkflow(overrides = {}) {
+  return {
+    workflow_id: "WF-TEST0001",
+    scenario_id: null,
+    status: "COMPLETED",
+    cost_event: costEvent,
+    validated_event: costEvent,
+    validation_result: {
+      is_valid: true,
+      errors: [],
+      warnings: [],
+      checked_fields: [],
+      period_days: 30,
+    },
+    variance_metrics: null,
+    ownership_status: null,
+    budget_flags: null,
+    change_context: {},
+    agent_outputs: [],
+    final_recommendation: null,
+    explanation: null,
+    audit_reference: null,
+    errors: [],
+    submitted_at: "2026-11-30T10:00:00Z",
+    completed_at: "2026-11-30T10:00:01Z",
+    ...overrides,
+  };
+}
+
+function stageChunk(html, title) {
+  const steps = html.split('<li class="flow-step').slice(1);
+  const step = steps.find((chunk) => chunk.includes(`<strong>${title}</strong>`));
+  assert.ok(step, `stage "${title}" was not rendered`);
+  return step.split("</li>")[0];
+}
+
+function stageStatus(html, title) {
+  const chunk = stageChunk(html, title);
+  const state = chunk.match(/^ ([a-z_]+)"/);
+  const badge = chunk.match(/<span class="badge [^"]+">([^<]+)<\/span>/);
+  assert.ok(state, `stage "${title}" has no state class`);
+  assert.ok(badge, `stage "${title}" has no badge`);
+  return { state: state[1], label: badge[1] };
+}
+
+function agentChunk(html, agentName) {
+  const steps = html.split('<li class="agent-step').slice(1);
+  const escapedName = agentName.replace(/&/g, "&amp;");
+  const step = steps.find((chunk) =>
+    chunk.includes(`<strong>${escapedName}</strong>`),
+  );
+  assert.ok(step, `agent "${agentName}" was not rendered`);
+  return step.split("</li>")[0];
+}
+
+function agentBadge(html, agentName) {
+  const chunk = agentChunk(html, agentName);
+  const badge = chunk.match(/<span class="badge [^"]+">([^<]+)<\/span>/);
+  assert.ok(badge, `agent "${agentName}" has no status badge`);
+  return badge[1];
+}
+
+test("successful execution shows Domain agents as COMPLETED in order", () => {
+  const html = render(
+    makeWorkflow({
+      agent_outputs: [
+        trace(1, "Cost Intake Agent", "COMPLETED"),
+        trace(2, "Variance Agent", "COMPLETED"),
+        trace(3, "Ownership & Tagging Agent", "COMPLETED"),
+        trace(4, "Budget & Change Agent", "COMPLETED"),
+        trace(5, "FinOps Decision Agent", "COMPLETED"),
+      ],
+    }),
+    policy,
+  );
+
+  const domain = stageStatus(html, "Domain agents");
+  assert.equal(domain.label, "COMPLETED");
+  assert.equal(domain.state, "completed");
+  assert.match(
+    stageChunk(html, "Domain agents"),
+    /4 of 4 domain agents completed in order: Cost Intake Agent → Variance Agent → Ownership &amp; Tagging Agent → Budget &amp; Change Agent/,
+  );
+  for (const agent of DOMAIN_AGENTS) {
+    assert.equal(agentBadge(html, agent), "COMPLETED");
   }
+});
 
-  const decision = workflow.final_recommendation;
-  const domainTraces = asArray(workflow.agent_outputs).filter(
-    (trace) =>
-      typeof trace?.agent === "string" && trace.agent !== DECISION_AGENT_NAME,
+test("invalid input shows Domain agents as NOT EXECUTED", () => {
+  const html = render(
+    makeWorkflow({
+      status: "INVALID_INPUT",
+      validated_event: null,
+      validation_result: {
+        is_valid: false,
+        errors: ["baseline_cost must be greater than zero."],
+        warnings: [],
+        checked_fields: [],
+        period_days: 30,
+      },
+      agent_outputs: [
+        trace(1, "Cost Intake Agent", "COMPLETED"),
+        trace(2, "FinOps Decision Agent", "COMPLETED"),
+      ],
+    }),
+    policy,
   );
-  const domainAgentCount = AGENTS.length - 1;
-  const allDomainCompleted =
-    domainTraces.length === domainAgentCount &&
-    domainTraces.every((trace) => trace.status === "COMPLETED");
 
-  const stages: FlowStage[] = [
-    {
-      title: "Business input",
-      detail: `${workflow.scenario_id ?? "Submitted cost event"} · ${workflow.cost_event?.resource_name ?? "unknown resource"} (${workflow.cost_event?.resource_id ?? "no id"})`,
-      state: "done",
-    },
-    {
-      title: "Context builder",
-      detail: `Workflow ${workflow.workflow_id || "unknown workflow"} created for this run.`,
-      state: "done",
-    },
-    {
-      title: "Run-scoped shared workflow context",
-      detail: `${populatedContextFields} of ${CONTEXT_FIELDS.length} context fields populated.`,
-      state: "done",
-    },
-    {
-      title: "Domain agents",
-      detail: allDomainCompleted
-        ? `${domainTraces.length} of ${domainAgentCount} domain agents executed in order: ${domainTraces.map((trace) => trace.agent ?? "unknown agent").join(" → ")}.`
-        : `${domainTraces.length} of ${domainAgentCount} domain agents executed (${domainTraces.map((trace) => trace.agent ?? "unknown agent").join(", ") || "none"}); workflow status ${workflow.status || "unknown"}.`,
-      state: allDomainCompleted ? "done" : "skipped",
-    },
-  ];
+  const domain = stageStatus(html, "Domain agents");
+  assert.equal(domain.label, "NOT EXECUTED");
+  assert.equal(domain.state, "not_executed");
+  assert.match(
+    stageChunk(html, "Domain agents"),
+    /Input validation failed, so domain-agent analysis did not run/,
+  );
+  assert.equal(agentBadge(html, "Variance Agent"), "NOT EXECUTED");
+  assert.equal(agentBadge(html, "Ownership & Tagging Agent"), "NOT EXECUTED");
+  assert.equal(agentBadge(html, "Budget & Change Agent"), "NOT EXECUTED");
+  assert.equal(agentBadge(html, "Cost Intake Agent"), "COMPLETED");
+});
 
-  const ruleEvaluations = asArray(decision?.rule_evaluations);
-  const triggeredRules = asArray(decision?.triggered_rules);
-  const evidence = asArray(decision?.evidence);
-  const actions = asArray(decision?.actions);
+test("partial domain-agent failure shows PARTIALLY COMPLETED", () => {
+  const html = render(
+    makeWorkflow({
+      status: "FAILED",
+      agent_outputs: [
+        trace(1, "Cost Intake Agent", "COMPLETED"),
+        trace(2, "Variance Agent", "FAILED"),
+        trace(3, "Ownership & Tagging Agent", "COMPLETED"),
+        trace(4, "Budget & Change Agent", "COMPLETED"),
+        trace(5, "FinOps Decision Agent", "COMPLETED"),
+      ],
+    }),
+    policy,
+  );
 
-  if (decision && ruleEvaluations.length > 0) {
-    stages.push({
-      title: "Rules, scoring and evidence",
-      detail: `${triggeredRules.length} rule(s) triggered · priority ${decision.priority ?? "—"} · score ${decision.score ?? "—"} · ${evidence.length} evidence item(s). Evaluated by the FinOps Decision Agent.`,
-      state: "done",
-    });
-  } else if (decision) {
-    stages.push({
-      title: "Rules, scoring and evidence",
-      detail: `Rules were not evaluated (${decision.decision_status ?? "unknown"}). No recommendation is produced from invalid or incomplete input.`,
-      state: "skipped",
-    });
-  } else {
-    stages.push({
-      title: "Rules, scoring and evidence",
-      detail: "Not run: the FinOps Decision Agent produced no output.",
-      state: "skipped",
-    });
+  const domain = stageStatus(html, "Domain agents");
+  assert.equal(domain.label, "PARTIALLY COMPLETED");
+  assert.equal(domain.state, "partially_completed");
+  assert.match(
+    stageChunk(html, "Domain agents"),
+    /3 of 4 domain agents completed and 1 failed/,
+  );
+  assert.match(
+    stageChunk(html, "Domain agents"),
+    /Cost Intake Agent \(COMPLETED\) → Variance Agent \(FAILED\)/,
+  );
+  assert.equal(agentBadge(html, "Variance Agent"), "FAILED");
+  assert.equal(agentBadge(html, "Ownership & Tagging Agent"), "COMPLETED");
+});
+
+test("total domain-agent failure shows FAILED", () => {
+  const html = render(
+    makeWorkflow({
+      status: "FAILED",
+      agent_outputs: [
+        trace(1, "Cost Intake Agent", "FAILED"),
+        trace(2, "Variance Agent", "FAILED"),
+        trace(3, "Ownership & Tagging Agent", "FAILED"),
+        trace(4, "Budget & Change Agent", "FAILED"),
+        trace(5, "FinOps Decision Agent", "COMPLETED"),
+      ],
+    }),
+    policy,
+  );
+
+  const domain = stageStatus(html, "Domain agents");
+  assert.equal(domain.label, "FAILED");
+  assert.equal(domain.state, "failed");
+  assert.match(
+    stageChunk(html, "Domain agents"),
+    /No domain agent completed; 4 failed/,
+  );
+  for (const agent of DOMAIN_AGENTS) {
+    assert.equal(agentBadge(html, agent), "FAILED");
   }
+});
 
-  stages.push({
-    title: "Decision / recommendation",
-    detail: decision
-      ? actions.length > 0
-        ? `${decision.decision_status ?? "UNKNOWN"}: ${actions.join(", ")} from the FinOps Decision Agent.`
-        : `${decision.decision_status ?? "UNKNOWN"}: no action returned by the FinOps Decision Agent.`
-      : "No decision output was produced.",
-    state: decision ? "done" : "skipped",
-  });
-
-  stages.push({
-    title: "Explanation",
-    detail:
-      workflow.explanation?.headline ??
-      "No explanation headline was recorded for this run.",
-    state: workflow.explanation ? "done" : "skipped",
-  });
-
-  stages.push({
-    title: "Audit",
-    detail: workflow.audit_reference
-      ? `Audit record ${workflow.audit_reference} stores the input reference, agent sequence, outputs, rules and final actions.`
-      : "No audit record was written for this run.",
-    state: workflow.audit_reference ? "done" : "skipped",
-  });
-
-  return stages;
-}
-
-interface Props {
-  workflow: WorkflowContext | null;
-  policy: FinOpsPolicy | null;
-}
-
-export function WorkflowConsole({ workflow, policy }: Props) {
-  const cells = CONTEXT_FIELDS.map((entry) => ({
-    ...entry,
-    cell: workflow
-      ? contextCell(entry.field, workflow)
-      : emptyValue("not started"),
-  }));
-  const populated = cells.filter((entry) => entry.cell.state === "set").length;
-  const stages = buildFlow(workflow, populated);
-  const traces = new Map(
-    asArray(workflow?.agent_outputs)
-      .filter((trace) => typeof trace?.agent === "string" && trace.agent !== "")
-      .map((trace) => [trace.agent, trace] as const),
+test("failed intake without completed domain agent shows FAILED, not NOT EXECUTED", () => {
+  const html = render(
+    makeWorkflow({
+      status: "INVALID_INPUT",
+      validated_event: null,
+      validation_result: null,
+      agent_outputs: [
+        trace(1, "Cost Intake Agent", "FAILED"),
+        trace(2, "FinOps Decision Agent", "COMPLETED"),
+      ],
+    }),
+    policy,
   );
 
-  return (
-    <section className="card workflow-console">
-      <div className="card-header">
-        <div>
-          <h2>Workflow console</h2>
-          <p className="muted small">
-            How this application turns a cost event into a recommendation:
-            business input, run-scoped shared workflow context, five agents,
-            deterministic rules, explanation and audit.{" "}
-            {workflow
-              ? `Current run: ${workflow.workflow_id || "unknown workflow"}.`
-              : "Run a scenario or submit a cost event to fill the console with real outputs."}
-          </p>
-        </div>
-        {workflow ? (
-          <span className="badge neutral">{workflow.status || "UNKNOWN"}</span>
-        ) : null}
-      </div>
+  const domain = stageStatus(html, "Domain agents");
+  assert.equal(domain.label, "FAILED");
+  assert.equal(domain.state, "failed");
+});
 
-      <h3>Execution flow</h3>
-      <ol className="flow">
-        {stages.map((stage, index) => (
-          <li key={stage.title} className={`flow-step ${stage.state}`}>
-            <span className="flow-marker">{index + 1}</span>
-            <div className="flow-body">
-              <div className="flow-title-row">
-                <strong>{stage.title}</strong>
-                <span
-                  className={`badge ${FLOW_BADGE[stage.state].className}`}
-                >
-                  {FLOW_BADGE[stage.state].label}
-                </span>
-              </div>
-              <p className="small muted flow-detail">{stage.detail}</p>
-            </div>
-          </li>
-        ))}
-      </ol>
+test("no workflow shows Domain agents as IDLE", () => {
+  const html = render(null, policy);
+  const domain = stageStatus(html, "Domain agents");
+  assert.equal(domain.label, "IDLE");
+  assert.equal(domain.state, "idle");
+  assert.match(html, /Context Builder initializes one run-scoped shared workflow context/);
+});
 
-      <h3>Run-scoped shared workflow context</h3>
-      <p className="muted small">
-        One context object is created per run by the Context Builder. Every
-        agent reads from it and writes its structured output back into it. This
-        is run-scoped shared workflow context, not permanent memory: the MVP
-        keeps it in memory and it is lost when the API restarts.
-      </p>
-      <div className="table-scroll">
-        <table className="data-table context-table">
-          <thead>
-            <tr>
-              <th>Context field</th>
-              <th>Written by</th>
-              <th>Value in this run</th>
-            </tr>
-          </thead>
-          <tbody>
-            {cells.map((entry) => (
-              <tr
-                key={entry.field}
-                className={entry.cell.state === "empty" ? "context-empty" : ""}
-              >
-                <td>
-                  <code>{entry.field}</code>
-                </td>
-                <td className="small">{entry.writer}</td>
-                <td className="small">{entry.cell.value}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      <h3>Agent execution order and structured outputs</h3>
-      <p className="muted small">
-        Agents run one after another. Each agent has one responsibility, reads
-        the shared context (and the active FinOps policy), and returns a
-        structured output.
-      </p>
-      <ol className="agent-timeline">
-        {AGENTS.map((agent) => {
-          const trace = traces.get(agent.name);
-          const status =
-            trace && typeof trace.status === "string" && trace.status
-              ? trace.status
-              : "UNKNOWN";
-          const facts =
-            workflow && trace ? inputFacts(agent.name, workflow, policy) : [];
-          return (
-            <li key={agent.name} className="agent-step">
-              <div className="agent-head">
-                <span className="trace-step">{trace ? (trace.step ?? "–") : "–"}</span>
-                <strong>{agent.name}</strong>
-                {trace ? (
-                  <span className={`badge trace-${status.toLowerCase()}`}>
-                    {status}
-                  </span>
-                ) : (
-                  <span className="badge trace-skipped">NOT EXECUTED</span>
-                )}
-                {trace &&
-                typeof trace.duration_ms === "number" &&
-                Number.isFinite(trace.duration_ms) ? (
-                  <span className="muted small">
-                    {trace.duration_ms.toFixed(2)} ms
-                  </span>
-                ) : null}
-              </div>
-              <p className="small agent-responsibility">{agent.responsibility}</p>
-              <p className="small muted agent-io">
-                Reads from context: {agent.reads.join(", ")} · Writes to
-                context: {agent.writes.join(", ")}
-              </p>
-              {trace ? (
-                <>
-                  <p className="small muted agent-summary">
-                    {trace.summary || "No summary was recorded."}
-                  </p>
-                  {facts.length > 0 ? (
-                    <>
-                      <span className="field-label">Input used</span>
-                      <ul className="fact-list">
-                        {facts.map((fact) => (
-                          <li key={fact}>{fact}</li>
-                        ))}
-                      </ul>
-                    </>
-                  ) : null}
-                  {trace.output ? (
-                    <details className="agent-output">
-                      <summary>Structured output (JSON)</summary>
-                      <pre className="json-output">
-                        {JSON.stringify(trace.output, null, 2)}
-                      </pre>
-                    </details>
-                  ) : (
-                    <p className="small muted">
-                      No structured output was recorded.
-                    </p>
-                  )}
-                </>
-              ) : (
-                <p className="small muted">
-                  {workflow
-                    ? "Not executed for this run. The workflow stopped before this agent."
-                    : "Not run yet. Run a scenario or submit a cost event to execute this agent."}
-                </p>
-              )}
-            </li>
-          );
-        })}
-      </ol>
-    </section>
+test("console labels reconstructed input accurately and separates producers from recorders", () => {
+  const html = render(
+    makeWorkflow({
+      agent_outputs: [
+        trace(1, "Cost Intake Agent", "COMPLETED"),
+        trace(2, "Variance Agent", "COMPLETED"),
+        trace(3, "Ownership & Tagging Agent", "COMPLETED"),
+        trace(4, "Budget & Change Agent", "COMPLETED"),
+        trace(5, "FinOps Decision Agent", "COMPLETED"),
+      ],
+    }),
+    policy,
   );
-}
+
+  assert.match(html, /Relevant input reconstructed from workflow context/);
+  assert.match(html, /not a record of the exact input received at execution time/);
+  assert.doesNotMatch(html, /Input used/);
+  assert.match(html, /<th>Produced by<\/th>/);
+  assert.match(html, /<th>Recorded by<\/th>/);
+  assert.match(html, /Domain agents return structured outputs/);
+  assert.match(html, /FinOps Decision Agent receives the WorkflowContext directly/);
+  assert.doesNotMatch(html, /Every agent reads from it/);
+  assert.doesNotMatch(html, /Reads from context/);
+  assert.doesNotMatch(html, /Writes to context/);
+});
 </file>
 
 <file path="backend/app/agents/__init__.py">
@@ -2984,125 +2642,6 @@ pythonpath = .
 addopts = -q
 </file>
 
-<file path="frontend/src/components/AnomalyDetail.tsx">
-import type { AnomalyRecord, VarianceOutput } from "../types";
-import { CostTrend } from "./CostTrend";
-import { Field, SeverityBadge, formatMoney, formatSignedPercent } from "./ui";
-
-interface Props {
-  anomaly: AnomalyRecord;
-  variance: VarianceOutput | null;
-  onRunReview: () => void;
-  busy: boolean;
-}
-
-export function AnomalyDetail({ anomaly, variance, onRunReview, busy }: Props) {
-  const event = anomaly.event;
-  const absolute = event.current_cost - event.baseline_cost;
-  const percentage = (absolute / event.baseline_cost) * 100;
-  const budgetUtilisation =
-    (event.current_cost / event.budget_threshold) * 100;
-
-  return (
-    <section className="card">
-      <div className="card-header">
-        <div>
-          <h2>{event.resource_name}</h2>
-          <p className="muted small">
-            {event.resource_type} · {event.resource_id} · subscription{" "}
-            {event.subscription_id ?? "not recorded"}
-          </p>
-        </div>
-        <div className="card-header-actions">
-          <span className="muted small">
-            {event.cost_period_start} to {event.cost_period_end}
-          </span>
-          <button type="button" className="primary" onClick={onRunReview} disabled={busy}>
-            {busy ? "Running workflow..." : "Run anomaly review"}
-          </button>
-        </div>
-      </div>
-
-      <p className="description">{anomaly.description}</p>
-
-      <div className="kpi-grid">
-        <Field label="Baseline spend" value={formatMoney(event.baseline_cost, event.currency)} />
-        <Field label="Current spend" value={formatMoney(event.current_cost, event.currency)} />
-        <Field
-          label="Variance"
-          value={
-            <span className={absolute >= 0 ? "variance up" : "variance down"}>
-              {formatSignedPercent(percentage)}
-            </span>
-          }
-          hint={formatMoney(absolute, event.currency)}
-        />
-        <Field
-          label="Variance severity"
-          value={variance ? <SeverityBadge severity={variance.severity} /> : "not calculated"}
-          hint={
-            variance
-              ? `bands: MEDIUM >= ${variance.thresholds.medium_variance_percent}%, HIGH >= ${variance.thresholds.high_variance_percent}%`
-              : "run the review to calculate"
-          }
-        />
-        <Field
-          label="Budget"
-          value={formatMoney(event.budget_threshold, event.currency)}
-          hint={`${budgetUtilisation.toFixed(2)}% utilisation`}
-        />
-      </div>
-
-      <h3>Current and historical spending</h3>
-      <CostTrend
-        history={anomaly.history}
-        currentLabel={event.cost_period_start.slice(0, 7)}
-        currentCost={event.current_cost}
-        baselineCost={event.baseline_cost}
-        currency={event.currency}
-      />
-
-      <h3>Variance table</h3>
-      <div className="table-scroll">
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>Month</th>
-              <th>Spend</th>
-              <th>Change from previous month</th>
-            </tr>
-          </thead>
-          <tbody>
-            {anomaly.history.map((month, index) => {
-              const previous = anomaly.history[index - 1];
-              const change = previous
-                ? ((month.cost - previous.cost) / previous.cost) * 100
-                : null;
-              return (
-                <tr key={month.month}>
-                  <td>{month.month}</td>
-                  <td>{formatMoney(month.cost, event.currency)}</td>
-                  <td>{change === null ? "—" : formatSignedPercent(change)}</td>
-                </tr>
-              );
-            })}
-            <tr className="highlight-row">
-              <td>{event.cost_period_start.slice(0, 7)} (current)</td>
-              <td>{formatMoney(event.current_cost, event.currency)}</td>
-              <td>
-                <span className={absolute >= 0 ? "variance up" : "variance down"}>
-                  {formatSignedPercent(percentage)} vs baseline
-                </span>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-  );
-}
-</file>
-
 <file path="frontend/src/components/AnomalyList.tsx">
 import type { AnomalyRecord, ScenarioSummary } from "../types";
 import { formatMoney, formatSignedPercent } from "./ui";
@@ -3184,74 +2723,6 @@ export function AnomalyList({
         </ul>
       </section>
     </aside>
-  );
-}
-</file>
-
-<file path="frontend/src/components/AuditTrail.tsx">
-import type { AuditRecord } from "../types";
-import { formatDateTime } from "./ui";
-
-interface Props {
-  records: AuditRecord[];
-  selectedAuditId: string | null;
-  onSelect: (auditId: string) => void;
-}
-
-export function AuditTrail({ records, selectedAuditId, onSelect }: Props) {
-  return (
-    <section className="card">
-      <h2>Audit trail</h2>
-      <p className="muted small">
-        In-memory audit records, newest first. Each run stores the input, agent
-        sequence, outputs, rules and the final recommendation.
-      </p>
-      {records.length === 0 ? (
-        <p className="muted small">No audit records yet. Run a review.</p>
-      ) : (
-        <div className="table-scroll">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Audit ID</th>
-                <th>Executed</th>
-                <th>Actions</th>
-                <th>Rules</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {records.map((record) => (
-                <tr
-                  key={record.audit_id}
-                  className={record.audit_id === selectedAuditId ? "highlight-row" : ""}
-                  onClick={() => onSelect(record.audit_id)}
-                >
-                  <td>
-                    <code>{record.audit_id}</code>
-                    <div className="muted small">{record.scenario_id ?? "custom input"}</div>
-                  </td>
-                  <td>{formatDateTime(record.executed_at)}</td>
-                  <td>{record.final_actions.join(", ") || "none"}</td>
-                  <td className="small">{record.triggered_rules.join(", ") || "none"}</td>
-                  <td>
-                    <span
-                      className={
-                        record.fallback_status === "NONE"
-                          ? "badge tag-ok"
-                          : "badge tag-missing"
-                      }
-                    >
-                      {record.status}
-                    </span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </section>
   );
 }
 </file>
@@ -3355,27 +2826,47 @@ export function CostTrend({
     { label: currentLabel, cost: currentCost, current: true },
   ];
   const max = Math.max(...points.map((point) => point.cost), baselineCost, 1);
+  const baselinePercent = Math.min(
+    Math.max((baselineCost / max) * 100, 0),
+    100,
+  );
 
   return (
     <div className="trend">
-      <div className="trend-baseline" style={{ bottom: `${(baselineCost / max) * 100}%` }}>
-        <span>baseline {formatMoney(baselineCost, currency)}</span>
-      </div>
-      <div className="trend-bars">
-        {points.map((point) => (
-          <div className="trend-column" key={`${point.label}-${point.current}`}>
-            <div className="trend-value">
-              {formatMoney(point.cost, currency)}
-            </div>
+      <div className="trend-plot">
+        <div
+          className="trend-baseline"
+          style={{ bottom: `${baselinePercent}%` }}
+        >
+          <span>Baseline {formatMoney(baselineCost, currency)}</span>
+        </div>
+        <div className="trend-bars">
+          {points.map((point) => (
             <div
-              className={`trend-bar ${point.current ? "current" : ""}`}
-              style={{ height: `${Math.max((point.cost / max) * 100, 2)}%` }}
-              title={`${point.label}: ${formatMoney(point.cost, currency)}`}
-            />
-            <div className="trend-label">
-              {point.label}
-              {point.current ? " (current)" : ""}
+              className="trend-column"
+              key={`${point.label}-${point.current}`}
+            >
+              <div
+                className={`trend-bar ${point.current ? "current" : ""}`}
+                style={{ height: `${Math.max((point.cost / max) * 100, 2)}%` }}
+                title={`${point.label}: ${formatMoney(point.cost, currency)}`}
+              >
+                <span className="trend-value">
+                  {formatMoney(point.cost, currency)}
+                </span>
+              </div>
             </div>
+          ))}
+        </div>
+      </div>
+      <div className="trend-labels">
+        {points.map((point) => (
+          <div
+            className="trend-label"
+            key={`${point.label}-${point.current}`}
+          >
+            {point.label}
+            {point.current ? " (current)" : ""}
           </div>
         ))}
       </div>
@@ -3625,341 +3116,6 @@ export function EventForm({ busy, onSubmit }: Props) {
 }
 </file>
 
-<file path="frontend/src/components/OwnershipPanel.tsx">
-import type { CostEvent, FinOpsPolicy, OwnershipOutput } from "../types";
-
-interface Props {
-  event: CostEvent;
-  ownership: OwnershipOutput | null;
-  policy: FinOpsPolicy | null;
-}
-
-export function OwnershipPanel({ event, ownership, policy }: Props) {
-  const requiredTags = ownership?.required_tags ?? policy?.required_tags ?? [];
-  const missingTags = ownership
-    ? ownership.missing_tags
-    : requiredTags.filter((tag) => !event.tags[tag]);
-  const ownerName = ownership ? ownership.owner : event.owner;
-
-  return (
-    <section className="card">
-      <h2>Ownership and tagging</h2>
-      <p className="muted small">
-        {ownership
-          ? "Result of the Ownership & Tagging Agent."
-          : "Recorded metadata. Run the review to verify it."}
-      </p>
-
-      <div className="kpi-grid compact">
-        <div className="field">
-          <span className="field-label">Owner</span>
-          <span className={ownerName ? "field-value" : "field-value missing"}>
-            {ownerName ?? "missing"}
-          </span>
-        </div>
-        <div className="field">
-          <span className="field-label">Required tags</span>
-          <span className={missingTags.length === 0 ? "field-value" : "field-value missing"}>
-            {missingTags.length === 0
-              ? "complete"
-              : `${missingTags.length} missing`}
-          </span>
-        </div>
-      </div>
-
-      <div className="table-scroll">
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>Required tag</th>
-              <th>Value</th>
-              <th>Status</th>
-            </tr>
-          </thead>
-          <tbody>
-            {requiredTags.map((tag) => {
-              const value = event.tags[tag];
-              return (
-                <tr key={tag}>
-                  <td>{tag}</td>
-                  <td>{value ?? "—"}</td>
-                  <td>
-                    <span className={value ? "badge tag-ok" : "badge tag-missing"}>
-                      {value ? "present" : "missing"}
-                    </span>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-
-      {ownership && !ownership.is_compliant ? (
-        <p className="note warning">
-          Cost-allocation gaps: {ownership.missing_metadata.join(", ")}.
-        </p>
-      ) : null}
-    </section>
-  );
-}
-</file>
-
-<file path="frontend/src/components/ReviewResult.tsx">
-import type { Severity, WorkflowContext } from "../types";
-import {
-  ActionChip,
-  SeverityBadge,
-  formatDateTime,
-  formatMoney,
-} from "./ui";
-
-interface Props {
-  workflow: WorkflowContext;
-  onSelectAudit: (auditId: string) => void;
-  children?: React.ReactNode;
-}
-
-// Base score by variance severity (backend PRIORITY_SCORE_BASE), plus 10 per extra action.
-const SCORE_BASE: Record<Severity, number> = { LOW: 15, MEDIUM: 45, HIGH: 75 };
-
-export function ReviewResult({ workflow, onSelectAudit, children }: Props) {
-  const decision = workflow.final_recommendation;
-  const explanation = workflow.explanation;
-  const currency = workflow.cost_event.currency;
-
-  return (
-    <>
-      <section className="card decision">
-        <div className="card-header">
-          <div>
-            <h2>FinOps recommendation</h2>
-            <p className="muted small">
-              Workflow {workflow.workflow_id}
-              {workflow.scenario_id ? ` · ${workflow.scenario_id}` : ""} ·{" "}
-              {workflow.status}
-            </p>
-          </div>
-          {decision ? (
-            <div className="decision-meta">
-              <span className="muted small">Review priority</span>
-              <SeverityBadge severity={decision.priority} />
-              <span className="muted small">Score {decision.score}</span>
-            </div>
-          ) : null}
-        </div>
-
-        {decision &&
-        decision.decision_status === "RECOMMENDED" &&
-        workflow.variance_metrics ? (
-          <p className="muted small score-hint">
-            Priority is HIGH when BUDGET_ESCALATION or INVESTIGATE_SPIKE is
-            present, MEDIUM when TAGGING_FIX or OWNER_REVIEW is present, and LOW
-            otherwise. Score {decision.score} = base{" "}
-            {SCORE_BASE[workflow.variance_metrics.severity]} for{" "}
-            {workflow.variance_metrics.severity} variance size + 10 per extra
-            action beyond the first, capped at 100.
-          </p>
-        ) : null}
-
-        {decision === null ? (
-          <p className="note warning">No decision output was produced.</p>
-        ) : (
-          <>
-            <div className="action-row">
-              {decision.actions.length === 0 ? (
-                <span className="note warning">
-                  No recommendation ({decision.decision_status}).
-                </span>
-              ) : (
-                decision.actions.map((action) => (
-                  <ActionChip key={action} action={action} />
-                ))
-              )}
-            </div>
-            {!decision.is_actionable ? (
-              <p className="note warning">
-                The decision engine did not produce an actionable recommendation.
-                See the errors and validation result below.
-              </p>
-            ) : null}
-
-            <h3>Triggered rules</h3>
-            <ul className="rule-list">
-              {decision.rule_evaluations
-                .filter((rule) => rule.triggered)
-                .map((rule) => (
-                  <li key={rule.rule_id} className="rule triggered">
-                    <div className="rule-head">
-                      <code>{rule.rule_id}</code>
-                      <ActionChip action={rule.action} />
-                    </div>
-                    <p className="small muted">{rule.description}</p>
-                    <p>{rule.reason}</p>
-                  </li>
-                ))}
-              {decision.rule_evaluations.filter((rule) => rule.triggered).length ===
-              0 ? (
-                <li className="muted small">No rule was triggered.</li>
-              ) : null}
-            </ul>
-
-            <h3>All evaluated rules (no rule suppresses another)</h3>
-            <div className="table-scroll">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Rule</th>
-                    <th>Action</th>
-                    <th>Result</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {decision.rule_evaluations.map((rule) => (
-                    <tr key={rule.rule_id}>
-                      <td>
-                        <code>{rule.rule_id}</code>
-                        <div className="muted small">{rule.description}</div>
-                      </td>
-                      <td>{rule.action}</td>
-                      <td>
-                        <span className={rule.triggered ? "badge tag-missing" : "badge neutral"}>
-                          {rule.triggered ? "triggered" : "not triggered"}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-      </section>
-
-      {explanation ? (
-        <section className="card">
-          <h2>Explanation</h2>
-          <p className="headline">{explanation.headline}</p>
-          <ul className="narrative">
-            {explanation.narrative.map((line) => (
-              <li key={line}>{line}</li>
-            ))}
-          </ul>
-
-          <h3>Supporting evidence</h3>
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Agent</th>
-                  <th>Metric</th>
-                  <th>Value</th>
-                  <th>Detail</th>
-                </tr>
-              </thead>
-              <tbody>
-                {explanation.evidence.map((item) => (
-                  <tr key={`${item.source_agent}-${item.metric}`}>
-                    <td>{item.source_agent}</td>
-                    <td>{item.metric}</td>
-                    <td>
-                      <strong>{item.value}</strong>
-                    </td>
-                    <td className="muted small">{item.detail}</td>
-                  </tr>
-                ))}
-                {explanation.evidence.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} className="muted small">
-                      No evidence was produced for this workflow.
-                    </td>
-                  </tr>
-                ) : null}
-              </tbody>
-            </table>
-          </div>
-
-          {explanation.limitations.length > 0 ? (
-            <>
-              <h3>Limitations and missing data</h3>
-              <ul className="narrative limitations">
-                {explanation.limitations.map((line) => (
-                  <li key={line}>{line}</li>
-                ))}
-              </ul>
-            </>
-          ) : null}
-
-          <h3>Guardrails</h3>
-          <ul className="narrative guardrails">
-            {explanation.guardrails.map((line) => (
-              <li key={line}>{line}</li>
-            ))}
-          </ul>
-        </section>
-      ) : null}
-
-      {children}
-
-      <section className="card">
-        <h2>Audit</h2>
-        {workflow.audit_reference ? (
-          <button
-            type="button"
-            className="link-button"
-            onClick={() => onSelectAudit(workflow.audit_reference as string)}
-          >
-            Open audit record {workflow.audit_reference}
-          </button>
-        ) : (
-          <p className="muted small">No audit reference.</p>
-        )}
-        <dl className="definition-list">
-          <div>
-            <dt>Workflow ID</dt>
-            <dd>
-              <code>{workflow.workflow_id}</code>
-            </dd>
-          </div>
-          <div>
-            <dt>Submitted</dt>
-            <dd>{formatDateTime(workflow.submitted_at)}</dd>
-          </div>
-          <div>
-            <dt>Completed</dt>
-            <dd>
-              {workflow.completed_at ? formatDateTime(workflow.completed_at) : "—"}
-            </dd>
-          </div>
-          <div>
-            <dt>Agents executed</dt>
-            <dd>{workflow.agent_outputs.map((trace) => trace.agent).join(" → ")}</dd>
-          </div>
-          <div>
-            <dt>Audit reference</dt>
-            <dd className="small">
-              <code>{workflow.audit_reference ?? "not recorded"}</code>
-            </dd>
-          </div>
-          <div>
-            <dt>Errors</dt>
-            <dd>
-              {workflow.errors.length === 0
-                ? "none"
-                : workflow.errors.join(" | ")}
-            </dd>
-          </div>
-        </dl>
-        <p className="muted small">
-          Reviewed spend: {formatMoney(workflow.cost_event.current_cost, currency)}.
-          Audit records are stored in memory for this MVP.
-        </p>
-      </section>
-    </>
-  );
-}
-</file>
-
 <file path="frontend/src/components/ui.tsx">
 import type { ActionType, Severity } from "../types";
 
@@ -4022,6 +3178,822 @@ export function Field({
 }
 </file>
 
+<file path="frontend/src/components/WorkflowConsole.tsx">
+import type {
+  AgentTrace,
+  FinOpsPolicy,
+  WorkflowContext,
+} from "../types";
+import { formatDateTime, formatMoney, formatSignedPercent } from "./ui";
+
+interface AgentInfo {
+  name: string;
+  responsibility: string;
+  inputs: string;
+  output: string;
+}
+
+// Names match the AGENT_NAME constants in backend/app/agents/*.
+const AGENTS: AgentInfo[] = [
+  {
+    name: "Cost Intake Agent",
+    responsibility:
+      "Validates and normalises the cost event: identifiers, cost period, baseline and numeric fields.",
+    inputs:
+      "cost_event and the active FinOps policy, passed by the orchestrator.",
+    output:
+      "returns validated_event and validation_result; the orchestrator records both in the context.",
+  },
+  {
+    name: "Variance Agent",
+    responsibility:
+      "Calculates the absolute and percentage variance and assigns the severity band from the active policy.",
+    inputs:
+      "validated_event and the active FinOps policy, passed by the orchestrator.",
+    output:
+      "returns variance_metrics; the orchestrator records it in the context.",
+  },
+  {
+    name: "Ownership & Tagging Agent",
+    responsibility:
+      "Checks that the resource has a recorded owner and every required cost-allocation tag.",
+    inputs:
+      "validated_event and the active FinOps policy, passed by the orchestrator.",
+    output:
+      "returns ownership_status; the orchestrator records it in the context.",
+  },
+  {
+    name: "Budget & Change Agent",
+    responsibility:
+      "Compares current spend with the budget threshold and produces the known planned-change context.",
+    inputs:
+      "validated_event and the active FinOps policy, passed by the orchestrator.",
+    output:
+      "returns budget_flags and change_context; the orchestrator records both in the context.",
+  },
+  {
+    name: "FinOps Decision Agent",
+    responsibility:
+      "Evaluates every deterministic rule independently and keeps all applicable actions with evidence, priority and score.",
+    inputs:
+      "the WorkflowContext directly, plus the active FinOps policy. It evaluates the available agent outputs in the context.",
+    output:
+      "returns final_recommendation; the orchestrator records it in the context.",
+  },
+];
+
+const DECISION_AGENT_NAME = "FinOps Decision Agent";
+
+// The four domain agents. The FinOps Decision Agent is not counted in the
+// Domain Agents stage status.
+const DOMAIN_AGENT_NAMES: string[] = AGENTS.filter(
+  (agent) => agent.name !== DECISION_AGENT_NAME,
+).map((agent) => agent.name);
+
+// One entry per field of WorkflowContext (backend/app/models/workflow_context.py).
+// The producer creates the value; the recorder stores it in the context.
+const CONTEXT_FIELDS: {
+  field: string;
+  producer: string;
+  recorder: string;
+}[] = [
+  { field: "workflow_id", producer: "Context Builder", recorder: "Context Builder" },
+  { field: "scenario_id", producer: "Context Builder", recorder: "Context Builder" },
+  { field: "status", producer: "Orchestrator", recorder: "Orchestrator" },
+  { field: "cost_event", producer: "Business input", recorder: "Context Builder" },
+  { field: "validated_event", producer: "Cost Intake Agent", recorder: "Orchestrator" },
+  { field: "validation_result", producer: "Cost Intake Agent", recorder: "Orchestrator" },
+  { field: "variance_metrics", producer: "Variance Agent", recorder: "Orchestrator" },
+  {
+    field: "ownership_status",
+    producer: "Ownership & Tagging Agent",
+    recorder: "Orchestrator",
+  },
+  { field: "budget_flags", producer: "Budget & Change Agent", recorder: "Orchestrator" },
+  { field: "change_context", producer: "Budget & Change Agent", recorder: "Orchestrator" },
+  {
+    field: "agent_outputs",
+    producer: "Orchestrator (execution trace)",
+    recorder: "Orchestrator",
+  },
+  {
+    field: "final_recommendation",
+    producer: "FinOps Decision Agent",
+    recorder: "Orchestrator",
+  },
+  { field: "explanation", producer: "Explanation service", recorder: "Orchestrator" },
+  { field: "audit_reference", producer: "Audit service", recorder: "Orchestrator" },
+  { field: "errors", producer: "Orchestrator", recorder: "Orchestrator" },
+  { field: "submitted_at", producer: "Context Builder", recorder: "Context Builder" },
+  { field: "completed_at", producer: "Orchestrator", recorder: "Orchestrator" },
+];
+
+interface ContextCell {
+  state: "set" | "empty";
+  value: string;
+}
+
+function setValue(value: string): ContextCell {
+  return { state: "set", value };
+}
+
+function emptyValue(value: string): ContextCell {
+  return { state: "empty", value };
+}
+
+function asArray<T>(value: T[] | null | undefined): T[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function safeMoney(value: unknown, currency: string): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? formatMoney(value, currency)
+    : "—";
+}
+
+function safePercent(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? formatSignedPercent(value)
+    : "—";
+}
+
+function safeDateTime(value: unknown): string {
+  return typeof value === "string" && !Number.isNaN(Date.parse(value))
+    ? formatDateTime(value)
+    : "—";
+}
+
+function contextCell(field: string, workflow: WorkflowContext): ContextCell {
+  const costEvent = workflow.cost_event;
+  const currency = costEvent?.currency ?? "";
+  switch (field) {
+    case "workflow_id":
+      return setValue(workflow.workflow_id || "not set");
+    case "scenario_id":
+      return workflow.scenario_id
+        ? setValue(workflow.scenario_id)
+        : emptyValue("not a seeded scenario");
+    case "status":
+      return setValue(workflow.status || "unknown");
+    case "cost_event": {
+      if (!costEvent) {
+        return emptyValue("not set");
+      }
+      return setValue(
+        `${costEvent.resource_name ?? "unknown resource"} (${costEvent.resource_id ?? "no id"}) · ${costEvent.cost_period_start ?? "—"} to ${costEvent.cost_period_end ?? "—"}`,
+      );
+    }
+    case "validated_event":
+      return workflow.validated_event
+        ? setValue("normalised copy of the cost event")
+        : emptyValue("not set");
+    case "validation_result": {
+      const validation = workflow.validation_result;
+      if (!validation) {
+        return emptyValue("not set");
+      }
+      return setValue(
+        validation.is_valid
+          ? `valid · ${validation.period_days ?? "—"}-day cost period`
+          : `rejected · ${asArray(validation.errors).length} validation error(s)`,
+      );
+    }
+    case "variance_metrics": {
+      const variance = workflow.variance_metrics;
+      return variance
+        ? setValue(
+            `${variance.direction ?? "UNKNOWN"} ${safePercent(variance.percentage_variance)} · severity ${variance.severity ?? "UNKNOWN"}`,
+          )
+        : emptyValue("not set");
+    }
+    case "ownership_status": {
+      const ownership = workflow.ownership_status;
+      if (!ownership) {
+        return emptyValue("not set");
+      }
+      return setValue(
+        ownership.is_compliant
+          ? "owner found · all required tags present"
+          : `gaps: ${asArray(ownership.missing_metadata).join(", ") || "unknown"}`,
+      );
+    }
+    case "budget_flags": {
+      const budget = workflow.budget_flags;
+      if (!budget) {
+        return emptyValue("not set");
+      }
+      const utilisation =
+        typeof budget.budget_utilisation_percent === "number" &&
+        Number.isFinite(budget.budget_utilisation_percent)
+          ? `${budget.budget_utilisation_percent.toFixed(2)}% utilisation`
+          : "utilisation not set";
+      return setValue(
+        `${budget.budget_breached ? `breached by ${safeMoney(budget.budget_excess, currency)}` : "within budget"} · ${utilisation}`,
+      );
+    }
+    case "change_context": {
+      const count = Object.keys(workflow.change_context ?? {}).length;
+      return count > 0
+        ? setValue(`${count} fields recorded`)
+        : emptyValue("not set");
+    }
+    case "agent_outputs": {
+      const outputs = asArray(workflow.agent_outputs).filter(
+        (trace) => trace?.agent !== undefined,
+      );
+      return outputs.length > 0
+        ? setValue(
+            `${outputs.length} trace(s): ${outputs.map((trace) => trace.agent ?? "unknown agent").join(" → ")}`,
+          )
+        : emptyValue("not started");
+    }
+    case "final_recommendation": {
+      const decision = workflow.final_recommendation;
+      if (!decision) {
+        return emptyValue("not set");
+      }
+      const actions = asArray(decision.actions);
+      return setValue(
+        `${actions.join(", ") || "no action"} · ${decision.decision_status ?? "unknown"} · priority ${decision.priority ?? "—"} · score ${decision.score ?? "—"}`,
+      );
+    }
+    case "explanation":
+      return workflow.explanation?.headline
+        ? setValue(workflow.explanation.headline)
+        : emptyValue("not set");
+    case "audit_reference":
+      return workflow.audit_reference
+        ? setValue(workflow.audit_reference)
+        : emptyValue("not recorded");
+    case "errors": {
+      const errors = asArray(workflow.errors);
+      return errors.length > 0
+        ? setValue(
+            `${errors.length} error(s): ${errors.join(" | ")}`,
+          )
+        : emptyValue("none");
+    }
+    case "submitted_at":
+      return setValue(safeDateTime(workflow.submitted_at));
+    case "completed_at":
+      return workflow.completed_at
+        ? setValue(safeDateTime(workflow.completed_at))
+        : emptyValue("not set");
+    default:
+      return emptyValue("—");
+  }
+}
+
+// Reconstructs contextual details from the final workflow context. These are
+// not a record of the exact input received by the agent at execution time.
+function reconstructedInputFacts(
+  agentName: string,
+  workflow: WorkflowContext,
+  policy: FinOpsPolicy | null,
+): string[] {
+  const event = workflow.validated_event ?? workflow.cost_event;
+  const currency = workflow.cost_event?.currency ?? "";
+  if (!event) {
+    return ["No cost event is available in the workflow context."];
+  }
+  switch (agentName) {
+    case "Cost Intake Agent": {
+      const input = workflow.cost_event;
+      if (!input) {
+        return ["cost_event is missing from the workflow context."];
+      }
+      return [
+        `cost_event.resource_id: ${input.resource_id ?? "missing"} (${input.resource_type ?? "unknown type"})`,
+        `cost_event period: ${input.cost_period_start ?? "—"} to ${input.cost_period_end ?? "—"}`,
+        `cost_event.baseline_cost: ${safeMoney(input.baseline_cost, currency)}`,
+        `cost_event.current_cost: ${safeMoney(input.current_cost, currency)}`,
+        `cost_event.budget_threshold: ${safeMoney(input.budget_threshold, currency)}`,
+        `cost_event.planned_change: ${input.planned_change ? "yes" : "no"}${
+          input.change_reference ? ` (${input.change_reference})` : ""
+        }`,
+        `cost_event.owner: ${input.owner ?? "missing"}; tags present: ${Object.keys(input.tags ?? {}).length}`,
+      ];
+    }
+    case "Variance Agent": {
+      const bands = workflow.variance_metrics?.thresholds;
+      const medium =
+        bands?.medium_variance_percent ?? policy?.medium_variance_percent;
+      const high = bands?.high_variance_percent ?? policy?.high_variance_percent;
+      return [
+        `validated_event.baseline_cost: ${safeMoney(event.baseline_cost, currency)}`,
+        `validated_event.current_cost: ${safeMoney(event.current_cost, currency)}`,
+        `policy bands: MEDIUM ≥ ${medium ?? "—"}%, HIGH ≥ ${high ?? "—"}%`,
+      ];
+    }
+    case "Ownership & Tagging Agent": {
+      const required =
+        workflow.ownership_status?.required_tags ?? policy?.required_tags ?? [];
+      const tags = Object.entries(event.tags ?? {});
+      return [
+        `validated_event.owner: ${event.owner ?? "missing"}`,
+        `validated_event.tags: ${
+          tags.length === 0
+            ? "none"
+            : tags.map(([key, value]) => `${key}=${value}`).join(", ")
+        }`,
+        `policy required_tags: ${asArray(required).join(", ") || "none"}`,
+      ];
+    }
+    case "Budget & Change Agent":
+      return [
+        `validated_event.current_cost: ${safeMoney(event.current_cost, currency)}`,
+        `validated_event.budget_threshold: ${safeMoney(event.budget_threshold, currency)}`,
+        `validated_event.planned_change: ${event.planned_change ? "yes" : "no"}; change_reference: ${event.change_reference ?? "none"}`,
+      ];
+    case "FinOps Decision Agent": {
+      const validation = workflow.validation_result;
+      const variance = workflow.variance_metrics;
+      const ownership = workflow.ownership_status;
+      const budget = workflow.budget_flags;
+      const facts: string[] = [
+        `validation_result: ${
+          validation ? (validation.is_valid ? "valid" : "rejected") : "missing"
+        }`,
+      ];
+      if (variance) {
+        facts.push(
+          `variance_metrics: ${variance.direction ?? "UNKNOWN"} ${safePercent(variance.percentage_variance)} · ${variance.severity ?? "UNKNOWN"}`,
+        );
+      }
+      if (ownership) {
+        facts.push(
+          `ownership_status: ${
+            ownership.is_compliant
+              ? "compliant"
+              : `gaps (${asArray(ownership.missing_metadata).join(", ") || "unknown"})`
+          }`,
+        );
+      }
+      if (budget) {
+        facts.push(
+          `budget_flags: ${
+            budget.budget_breached
+              ? `breached by ${safeMoney(budget.budget_excess, currency)}`
+              : "within budget"
+          }; planned change: ${budget.planned_change ? "yes" : "no"}`,
+        );
+      }
+      return facts;
+    }
+    default:
+      return [];
+  }
+}
+
+type FlowState =
+  | "completed"
+  | "partially_completed"
+  | "failed"
+  | "not_executed"
+  | "idle";
+
+interface FlowStage {
+  title: string;
+  detail: string;
+  state: FlowState;
+}
+
+const FLOW_BADGE: Record<FlowState, { label: string; className: string }> = {
+  completed: { label: "COMPLETED", className: "tag-ok" },
+  partially_completed: {
+    label: "PARTIALLY COMPLETED",
+    className: "severity-medium",
+  },
+  failed: { label: "FAILED", className: "trace-failed" },
+  not_executed: { label: "NOT EXECUTED", className: "trace-skipped" },
+  idle: { label: "IDLE", className: "neutral" },
+};
+
+function isValidTrace(trace: AgentTrace | null | undefined): trace is AgentTrace {
+  return (
+    typeof trace?.agent === "string" &&
+    trace.agent !== "" &&
+    typeof trace.status === "string"
+  );
+}
+
+function domainStageState(
+  workflow: WorkflowContext,
+  domainTraces: AgentTrace[],
+): FlowState {
+  const completed = domainTraces.filter(
+    (trace) => trace.status === "COMPLETED",
+  ).length;
+  const failed = domainTraces.filter(
+    (trace) => trace.status === "FAILED",
+  ).length;
+
+  // A failed intake with no completed domain agent is a total failure, even
+  // when the workflow status is INVALID_INPUT.
+  if (failed > 0 && completed === 0) {
+    return "failed";
+  }
+  if (
+    workflow.status === "INVALID_INPUT" ||
+    workflow.validation_result?.is_valid === false
+  ) {
+    return "not_executed";
+  }
+  if (completed === DOMAIN_AGENT_NAMES.length && failed === 0) {
+    return "completed";
+  }
+  if (completed > 0) {
+    return "partially_completed";
+  }
+  if (failed > 0) {
+    return "failed";
+  }
+  return "not_executed";
+}
+
+function buildFlow(
+  workflow: WorkflowContext | null,
+  populatedContextFields: number,
+): FlowStage[] {
+  if (!workflow) {
+    return [
+      {
+        title: "Business input",
+        detail:
+          "Select a seeded anomaly and press “Run anomaly review”, or submit a cost event below.",
+        state: "idle",
+      },
+      {
+        title: "Context builder",
+        detail:
+          "The Context Builder initializes one run-scoped shared workflow context with a new workflow ID.",
+        state: "idle",
+      },
+      {
+        title: "Run-scoped shared workflow context",
+        detail: `Holds the input, agent outputs, decision, explanation and audit reference for this run only (${CONTEXT_FIELDS.length} fields, not permanent memory). The orchestrator records the agent outputs in it.`,
+        state: "idle",
+      },
+      {
+        title: "Domain agents",
+        detail:
+          "Cost Intake → Variance → Ownership & Tagging → Budget & Change. The orchestrator runs them in this order, passes the required inputs and policy, and records their outputs in the context.",
+        state: "idle",
+      },
+      {
+        title: "Rules, scoring and evidence",
+        detail:
+          "The FinOps Decision Agent receives the WorkflowContext directly and evaluates every rule independently. No rule suppresses another.",
+        state: "idle",
+      },
+      {
+        title: "Decision / recommendation",
+        detail:
+          "The FinOps Decision Agent returns all applicable actions with priority, score and evidence.",
+        state: "idle",
+      },
+      {
+        title: "Explanation",
+        detail:
+          "Built from the workflow context only. It never adds evidence that the agents did not produce.",
+        state: "idle",
+      },
+      {
+        title: "Audit",
+        detail:
+          "An in-memory audit record stores the input, agent sequence, outputs, rules and final actions.",
+        state: "idle",
+      },
+    ];
+  }
+
+  const decision = workflow.final_recommendation;
+  const traces = asArray<AgentTrace | null | undefined>(workflow.agent_outputs);
+  const domainTraces = traces.filter(
+    (trace): trace is AgentTrace =>
+      isValidTrace(trace) && DOMAIN_AGENT_NAMES.includes(trace.agent),
+  );
+  const decisionTrace = traces.find(
+    (trace) => trace?.agent === DECISION_AGENT_NAME,
+  );
+  const decisionFailed = decisionTrace?.status === "FAILED";
+
+  const completedDomain = domainTraces.filter(
+    (trace) => trace.status === "COMPLETED",
+  ).length;
+  const failedDomain = domainTraces.filter(
+    (trace) => trace.status === "FAILED",
+  ).length;
+  const domainState = domainStageState(workflow, domainTraces);
+  const recordedOrder = domainTraces
+    .map((trace) => `${trace.agent} (${trace.status})`)
+    .join(" → ");
+  const agentNames = domainTraces
+    .map((trace) => trace.agent)
+    .join(" → ");
+
+  let domainDetail: string;
+  switch (domainState) {
+    case "completed":
+      domainDetail = `${completedDomain} of ${DOMAIN_AGENT_NAMES.length} domain agents completed in order: ${agentNames}.`;
+      break;
+    case "partially_completed":
+      domainDetail = `${completedDomain} of ${DOMAIN_AGENT_NAMES.length} domain agents completed and ${failedDomain} failed. Run order: ${recordedOrder}. Workflow status: ${workflow.status || "unknown"}.`;
+      break;
+    case "failed":
+      domainDetail = `No domain agent completed; ${failedDomain} failed. Run order: ${recordedOrder}. Workflow status: ${workflow.status || "unknown"}.`;
+      break;
+    default:
+      domainDetail =
+        workflow.status === "INVALID_INPUT" ||
+        workflow.validation_result?.is_valid === false
+          ? "Input validation failed, so domain-agent analysis did not run. Workflow status: INVALID_INPUT."
+          : "No domain agent trace is recorded for this run.";
+  }
+
+  const stages: FlowStage[] = [
+    {
+      title: "Business input",
+      detail: `${workflow.scenario_id ?? "Submitted cost event"} · ${workflow.cost_event?.resource_name ?? "unknown resource"} (${workflow.cost_event?.resource_id ?? "no id"})`,
+      state: "completed",
+    },
+    {
+      title: "Context builder",
+      detail: `The Context Builder initialized workflow ${workflow.workflow_id || "unknown workflow"} for this run.`,
+      state: "completed",
+    },
+    {
+      title: "Run-scoped shared workflow context",
+      detail: `${populatedContextFields} of ${CONTEXT_FIELDS.length} context fields populated. The orchestrator records the agent outputs, decision, explanation and audit reference in the context.`,
+      state: "completed",
+    },
+    {
+      title: "Domain agents",
+      detail: domainDetail,
+      state: domainState,
+    },
+  ];
+
+  const ruleEvaluations = asArray(decision?.rule_evaluations);
+  const triggeredRules = asArray(decision?.triggered_rules);
+  const evidence = asArray(decision?.evidence);
+  const actions = asArray(decision?.actions);
+
+  if (decisionFailed) {
+    stages.push({
+      title: "Rules, scoring and evidence",
+      detail: "The FinOps Decision Agent failed; rules were not evaluated.",
+      state: "failed",
+    });
+  } else if (decision && ruleEvaluations.length > 0) {
+    stages.push({
+      title: "Rules, scoring and evidence",
+      detail: `${triggeredRules.length} rule(s) triggered · priority ${decision.priority ?? "—"} · score ${decision.score ?? "—"} · ${evidence.length} evidence item(s). Evaluated by the FinOps Decision Agent.`,
+      state: "completed",
+    });
+  } else if (decision) {
+    stages.push({
+      title: "Rules, scoring and evidence",
+      detail: `Rules were not evaluated (${decision.decision_status ?? "unknown"}). No recommendation is produced from invalid or incomplete input.`,
+      state: "not_executed",
+    });
+  } else {
+    stages.push({
+      title: "Rules, scoring and evidence",
+      detail: "Not run: the FinOps Decision Agent produced no output.",
+      state: "not_executed",
+    });
+  }
+
+  stages.push({
+    title: "Decision / recommendation",
+    detail: decisionFailed
+      ? "The FinOps Decision Agent failed and produced no decision output."
+      : decision
+        ? actions.length > 0
+          ? `${decision.decision_status ?? "UNKNOWN"}: ${actions.join(", ")} from the FinOps Decision Agent.`
+          : `${decision.decision_status ?? "UNKNOWN"}: no action returned by the FinOps Decision Agent.`
+        : "No decision output was produced.",
+    state: decisionFailed
+      ? "failed"
+      : decision && decision.decision_status === "RECOMMENDED"
+        ? "completed"
+        : "not_executed",
+  });
+
+  stages.push({
+    title: "Explanation",
+    detail:
+      workflow.explanation?.headline ??
+      "No explanation headline was recorded for this run.",
+    state: workflow.explanation ? "completed" : "not_executed",
+  });
+
+  stages.push({
+    title: "Audit",
+    detail: workflow.audit_reference
+      ? `Audit record ${workflow.audit_reference} stores the input reference, agent sequence, outputs, rules and final actions.`
+      : "No audit record was written for this run.",
+    state: workflow.audit_reference ? "completed" : "not_executed",
+  });
+
+  return stages;
+}
+
+interface Props {
+  workflow: WorkflowContext | null;
+  policy: FinOpsPolicy | null;
+}
+
+export function WorkflowConsole({ workflow, policy }: Props) {
+  const cells = CONTEXT_FIELDS.map((entry) => ({
+    ...entry,
+    cell: workflow
+      ? contextCell(entry.field, workflow)
+      : emptyValue("not started"),
+  }));
+  const populated = cells.filter((entry) => entry.cell.state === "set").length;
+  const stages = buildFlow(workflow, populated);
+  const traces = new Map(
+    asArray<AgentTrace | null | undefined>(workflow?.agent_outputs)
+      .filter(
+        (trace): trace is AgentTrace =>
+          isValidTrace(trace) && trace.agent !== "",
+      )
+      .map((trace) => [trace.agent, trace] as const),
+  );
+
+  return (
+    <section className="card workflow-console">
+      <div className="card-header">
+        <div>
+          <h2>Workflow console</h2>
+          <p className="muted small">
+            How this application turns a cost event into a recommendation:
+            business input, run-scoped shared workflow context, five agents,
+            deterministic rules, explanation and audit.{" "}
+            {workflow
+              ? `Current run: ${workflow.workflow_id || "unknown workflow"}.`
+              : "Run a scenario or submit a cost event to fill the console with real outputs."}
+          </p>
+        </div>
+        {workflow ? (
+          <span className="badge neutral">{workflow.status || "UNKNOWN"}</span>
+        ) : null}
+      </div>
+
+      <h3>Execution flow</h3>
+      <ol className="flow">
+        {stages.map((stage, index) => (
+          <li key={stage.title} className={`flow-step ${stage.state}`}>
+            <span className="flow-marker">{index + 1}</span>
+            <div className="flow-body">
+              <div className="flow-title-row">
+                <strong>{stage.title}</strong>
+                <span
+                  className={`badge ${FLOW_BADGE[stage.state].className}`}
+                >
+                  {FLOW_BADGE[stage.state].label}
+                </span>
+              </div>
+              <p className="small muted flow-detail">{stage.detail}</p>
+            </div>
+          </li>
+        ))}
+      </ol>
+
+      <h3>Run-scoped shared workflow context</h3>
+      <p className="muted small">
+        The Context Builder initializes one run-scoped shared workflow context
+        for each run. The orchestrator passes the required inputs and the
+        active FinOps policy to each domain agent. Domain agents return
+        structured outputs, and the orchestrator records those outputs in the
+        context. The FinOps Decision Agent receives the WorkflowContext
+        directly and evaluates the available agent outputs. This is run-scoped
+        shared workflow context, not permanent memory: the MVP keeps it in
+        memory and it is lost when the API restarts.
+      </p>
+      <div className="table-scroll">
+        <table className="data-table context-table">
+          <thead>
+            <tr>
+              <th>Context field</th>
+              <th>Produced by</th>
+              <th>Recorded by</th>
+              <th>Value in this run</th>
+            </tr>
+          </thead>
+          <tbody>
+            {cells.map((entry) => (
+              <tr
+                key={entry.field}
+                className={entry.cell.state === "empty" ? "context-empty" : ""}
+              >
+                <td>
+                  <code>{entry.field}</code>
+                </td>
+                <td className="small">{entry.producer}</td>
+                <td className="small">{entry.recorder}</td>
+                <td className="small">{entry.cell.value}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Agent execution order and structured outputs</h3>
+      <p className="muted small">
+        Agents run one after another in the order shown. The orchestrator
+        passes the required inputs and the active FinOps policy to each domain
+        agent. Each domain agent returns a structured output, and the
+        orchestrator records it in the run-scoped shared workflow context. The
+        FinOps Decision Agent receives the WorkflowContext directly.
+      </p>
+      <ol className="agent-timeline">
+        {AGENTS.map((agent) => {
+          const trace = traces.get(agent.name);
+          const status =
+            trace && typeof trace.status === "string" && trace.status
+              ? trace.status
+              : "UNKNOWN";
+          const facts =
+            workflow && trace
+              ? reconstructedInputFacts(agent.name, workflow, policy)
+              : [];
+          return (
+            <li key={agent.name} className="agent-step">
+              <div className="agent-head">
+                <span className="trace-step">{trace ? (trace.step ?? "–") : "–"}</span>
+                <strong>{agent.name}</strong>
+                {trace ? (
+                  <span className={`badge trace-${status.toLowerCase()}`}>
+                    {status}
+                  </span>
+                ) : (
+                  <span className="badge trace-skipped">NOT EXECUTED</span>
+                )}
+                {trace &&
+                typeof trace.duration_ms === "number" &&
+                Number.isFinite(trace.duration_ms) ? (
+                  <span className="muted small">
+                    {trace.duration_ms.toFixed(2)} ms
+                  </span>
+                ) : null}
+              </div>
+              <p className="small agent-responsibility">{agent.responsibility}</p>
+              <p className="small muted agent-io">Input: {agent.inputs}</p>
+              <p className="small muted agent-io">Output: {agent.output}</p>
+              {trace ? (
+                <>
+                  <p className="small muted agent-summary">
+                    {trace.summary || "No summary was recorded."}
+                  </p>
+                  {facts.length > 0 ? (
+                    <>
+                      <span className="field-label">
+                        Relevant input reconstructed from workflow context
+                      </span>
+                      <ul className="fact-list">
+                        {facts.map((fact) => (
+                          <li key={fact}>{fact}</li>
+                        ))}
+                      </ul>
+                      <p className="small muted">
+                        Contextual details reconstructed from the workflow state
+                        after the run. They are not a record of the exact input
+                        received at execution time.
+                      </p>
+                    </>
+                  ) : null}
+                  {trace.output ? (
+                    <details className="agent-output">
+                      <summary>Structured output (JSON)</summary>
+                      <pre className="json-output">
+                        {JSON.stringify(trace.output, null, 2)}
+                      </pre>
+                    </details>
+                  ) : (
+                    <p className="small muted">
+                      No structured output was recorded.
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="small muted">
+                  {workflow
+                    ? "Not executed for this run. The workflow stopped before this agent."
+                    : "Not run yet. Run a scenario or submit a cost event to execute this agent."}
+                </p>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
+}
+</file>
+
 <file path="frontend/src/api.ts">
 import type {
   AnomalyRecord,
@@ -4077,242 +4049,6 @@ export const api = {
 };
 </file>
 
-<file path="frontend/src/App.tsx">
-import { useCallback, useEffect, useState } from "react";
-
-import { api } from "./api";
-import { AnomalyDetail } from "./components/AnomalyDetail";
-import { AnomalyList } from "./components/AnomalyList";
-import { AuditTrail } from "./components/AuditTrail";
-import { BudgetPanel } from "./components/BudgetPanel";
-import { EventForm } from "./components/EventForm";
-import { OwnershipPanel } from "./components/OwnershipPanel";
-import { ReviewResult } from "./components/ReviewResult";
-import { WorkflowConsole } from "./components/WorkflowConsole";
-import type {
-  AnomalyRecord,
-  AuditRecord,
-  CostEvent,
-  FinOpsPolicy,
-  ScenarioSummary,
-  WorkflowContext,
-} from "./types";
-
-export default function App() {
-  const [anomalies, setAnomalies] = useState<AnomalyRecord[]>([]);
-  const [scenarios, setScenarios] = useState<ScenarioSummary[]>([]);
-  const [policy, setPolicy] = useState<FinOpsPolicy | null>(null);
-  const [auditRecords, setAuditRecords] = useState<AuditRecord[]>([]);
-  const [selectedResourceId, setSelectedResourceId] = useState<string | null>(null);
-  const [workflow, setWorkflow] = useState<WorkflowContext | null>(null);
-  const [selectedAuditId, setSelectedAuditId] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [online, setOnline] = useState<boolean | null>(null);
-
-  const refreshAudit = useCallback(async () => {
-    try {
-      setAuditRecords(await api.auditRecords());
-    } catch {
-      /* the main error banner already reports API problems */
-    }
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const [anomalyList, scenarioList, policyValue] = await Promise.all([
-          api.anomalies(),
-          api.scenarios(),
-          api.policy(),
-        ]);
-        if (cancelled) {
-          return;
-        }
-        setAnomalies(anomalyList);
-        setScenarios(scenarioList);
-        setPolicy(policyValue);
-        setSelectedResourceId(anomalyList[0]?.resource_id ?? null);
-        setOnline(true);
-      } catch (loadError) {
-        if (!cancelled) {
-          setOnline(false);
-          setError(
-            loadError instanceof Error
-              ? `Cannot reach the API: ${loadError.message}`
-              : "Cannot reach the API.",
-          );
-        }
-      }
-      await refreshAudit();
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [refreshAudit]);
-
-  const selectedAnomaly =
-    anomalies.find((anomaly) => anomaly.resource_id === selectedResourceId) ?? null;
-
-  const selectAnomaly = (resourceId: string) => {
-    setSelectedResourceId(resourceId);
-    setWorkflow(null);
-    setSelectedAuditId(null);
-    setError(null);
-  };
-
-  const runSelectedReview = async () => {
-    if (!selectedAnomaly) {
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      const result = selectedAnomaly.scenario_id
-        ? await api.runScenario(selectedAnomaly.scenario_id)
-        : await api.submitWorkflow(selectedAnomaly.event);
-      setWorkflow(result);
-      await refreshAudit();
-    } catch (runError) {
-      setError(runError instanceof Error ? runError.message : "Workflow failed");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const runScenario = async (scenarioId: string) => {
-    const scenario = scenarios.find((item) => item.scenario_id === scenarioId);
-    if (scenario) {
-      setSelectedResourceId(scenario.event.resource_id);
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      const result = await api.runScenario(scenarioId);
-      setWorkflow(result);
-      await refreshAudit();
-    } catch (runError) {
-      setError(runError instanceof Error ? runError.message : "Workflow failed");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const submitCustomEvent = async (event: CostEvent) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const result = await api.submitWorkflow(event);
-      setWorkflow(result);
-      setSelectedResourceId(null);
-      await refreshAudit();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  // The ownership and budget panels show the selected anomaly, or the last
-  // custom submission when no anomaly is selected.
-  const shownEvent = selectedAnomaly?.event ?? workflow?.cost_event ?? null;
-
-  return (
-    <div className="app">
-      <header className="app-header">
-        <div>
-          <h1>AA014 · Cloud Cost Anomaly Review</h1>
-          <p className="muted small">
-            Deterministic FinOps review: intake, variance, ownership, budget and
-            change, then a recommendation with evidence and audit.
-          </p>
-        </div>
-        <div className="header-meta">
-          <span className={`status-dot ${online ? "online" : "offline"}`} />
-          <span className="muted small">
-            {online === null ? "checking API" : online ? "API connected" : "API offline"}
-          </span>
-          {policy ? (
-            <span className="muted small">
-              · bands MEDIUM ≥ {policy.medium_variance_percent}% / HIGH ≥{" "}
-              {policy.high_variance_percent}%
-            </span>
-          ) : null}
-        </div>
-      </header>
-
-      {error ? <div className="banner error">{error}</div> : null}
-
-      <main className="layout">
-        <AnomalyList
-          anomalies={anomalies}
-          scenarios={scenarios}
-          selectedResourceId={selectedResourceId}
-          busy={busy}
-          onSelect={selectAnomaly}
-          onRunScenario={runScenario}
-        />
-
-        <div className="content">
-          {selectedAnomaly ? (
-            <AnomalyDetail
-              anomaly={selectedAnomaly}
-              variance={workflow?.variance_metrics ?? null}
-              onRunReview={runSelectedReview}
-              busy={busy}
-            />
-          ) : workflow ? (
-            <section className="card">
-              <h2>Custom submission: {workflow.cost_event.resource_name}</h2>
-              <p className="muted small">
-                {workflow.cost_event.resource_id} ·{" "}
-                {workflow.cost_event.cost_period_start} to{" "}
-                {workflow.cost_event.cost_period_end} · current spend{" "}
-                {workflow.cost_event.current_cost.toLocaleString("en-US")}{" "}
-                {workflow.cost_event.currency}
-              </p>
-            </section>
-          ) : (
-            <section className="card">
-              <h2>No anomaly selected</h2>
-              <p className="muted small">
-                Pick an anomaly on the left, or submit a cost event below.
-              </p>
-            </section>
-          )}
-
-          {shownEvent ? (
-            <div className="two-column">
-              <OwnershipPanel
-                event={shownEvent}
-                ownership={workflow?.ownership_status ?? null}
-                policy={policy}
-              />
-              <BudgetPanel event={shownEvent} budget={workflow?.budget_flags ?? null} />
-            </div>
-          ) : null}
-
-          {workflow ? (
-            <ReviewResult workflow={workflow} onSelectAudit={setSelectedAuditId}>
-              <WorkflowConsole workflow={workflow} policy={policy} />
-            </ReviewResult>
-          ) : (
-            <WorkflowConsole workflow={null} policy={policy} />
-          )}
-
-          <EventForm busy={busy} onSubmit={submitCustomEvent} />
-
-          <AuditTrail
-            records={auditRecords}
-            selectedAuditId={selectedAuditId}
-            onSelect={setSelectedAuditId}
-          />
-        </div>
-      </main>
-    </div>
-  );
-}
-</file>
-
 <file path="frontend/src/main.tsx">
 import React from "react";
 import ReactDOM from "react-dom/client";
@@ -4325,830 +4061,6 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     <App />
   </React.StrictMode>,
 );
-</file>
-
-<file path="frontend/src/styles.css">
-:root {
-  --bg: #f4f6fa;
-  --surface: #ffffff;
-  --border: #dfe4ec;
-  --text: #1c2432;
-  --muted: #5f6b7d;
-  --primary: #1f4fd8;
-  --primary-dark: #173ba6;
-  --ok: #16794f;
-  --warn: #a04b00;
-  --danger: #b42318;
-  --chip-bg: #eef2fb;
-  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
-}
-
-* {
-  box-sizing: border-box;
-}
-
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font-size: 14px;
-  line-height: 1.5;
-}
-
-h1 {
-  font-size: 20px;
-  margin: 0 0 4px;
-}
-
-h2 {
-  font-size: 15px;
-  margin: 0 0 6px;
-}
-
-h3 {
-  font-size: 13px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--muted);
-  margin: 18px 0 8px;
-}
-
-code {
-  font-family: "Cascadia Mono", "Consolas", monospace;
-  font-size: 12px;
-}
-
-.muted {
-  color: var(--muted);
-}
-
-.small {
-  font-size: 12px;
-}
-
-.app {
-  max-width: 1500px;
-  margin: 0 auto;
-  padding: 16px 20px 48px;
-}
-
-.app-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 16px;
-  flex-wrap: wrap;
-  padding: 8px 4px 16px;
-  border-bottom: 1px solid var(--border);
-}
-
-.header-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.status-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--muted);
-}
-
-.status-dot.online {
-  background: var(--ok);
-}
-
-.status-dot.offline {
-  background: var(--danger);
-}
-
-.layout {
-  display: grid;
-  grid-template-columns: 320px minmax(0, 1fr);
-  gap: 16px;
-  margin-top: 16px;
-  align-items: start;
-}
-
-.sidebar,
-.content {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  min-width: 0;
-}
-
-.card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 16px;
-}
-
-.card-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.card-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.two-column {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-}
-
-.description {
-  margin: 10px 0 0;
-  color: var(--muted);
-}
-
-/* Buttons */
-button {
-  font: inherit;
-  cursor: pointer;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  padding: 8px 12px;
-  transition: background 0.12s ease, border-color 0.12s ease;
-}
-
-button:hover:not(:disabled) {
-  border-color: var(--primary);
-}
-
-button:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-button.primary {
-  background: var(--primary);
-  border-color: var(--primary);
-  color: #fff;
-  font-weight: 600;
-}
-
-button.primary:hover:not(:disabled) {
-  background: var(--primary-dark);
-}
-
-.link-button {
-  border: none;
-  background: none;
-  color: var(--primary);
-  padding: 0;
-  text-decoration: underline;
-}
-
-/* Anomaly list */
-.anomaly-list,
-.scenario-list {
-  list-style: none;
-  margin: 10px 0 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.anomaly-item {
-  width: 100%;
-  text-align: left;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  border-left: 3px solid transparent;
-}
-
-.anomaly-item.selected {
-  border-left-color: var(--primary);
-  background: #f0f4ff;
-  border-color: var(--border);
-}
-
-.anomaly-name {
-  font-weight: 600;
-}
-
-.anomaly-numbers {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12px;
-  color: var(--muted);
-  margin-top: 4px;
-}
-
-.scenario-button {
-  width: 100%;
-  text-align: left;
-  font-size: 12px;
-}
-
-.variance.up {
-  color: var(--danger);
-  font-weight: 600;
-}
-
-.variance.down {
-  color: var(--ok);
-  font-weight: 600;
-}
-
-/* KPI fields */
-.kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 12px;
-  margin-top: 14px;
-}
-
-.kpi-grid.compact {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-.field {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: #fafbfe;
-}
-
-.field-label {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--muted);
-}
-
-.field-value {
-  font-weight: 600;
-}
-
-.field-value.missing {
-  color: var(--danger);
-}
-
-.field-hint {
-  font-size: 11px;
-  color: var(--muted);
-}
-
-/* Chips and badges */
-.chip {
-  display: inline-block;
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  border: 1px solid transparent;
-}
-
-.action-tagging-fix {
-  background: #fff4e5;
-  color: #8a4b00;
-  border-color: #f3d4a8;
-}
-
-.action-budget-escalation {
-  background: #fdecec;
-  color: var(--danger);
-  border-color: #f5c6c1;
-}
-
-.action-investigate-spike {
-  background: #efe9ff;
-  color: #4c2aa8;
-  border-color: #d6c9f7;
-}
-
-.action-owner-review {
-  background: #e8f1ff;
-  color: var(--primary-dark);
-  border-color: #c3d6f8;
-}
-
-.action-no-action {
-  background: #e9f7f0;
-  color: var(--ok);
-  border-color: #bfe6d1;
-}
-
-.badge {
-  display: inline-block;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  border: 1px solid var(--border);
-}
-
-.severity-low,
-.badge.neutral {
-  background: #eef0f4;
-  color: var(--muted);
-}
-
-.severity-medium {
-  background: #fff4e5;
-  color: var(--warn);
-  border-color: #f3d4a8;
-}
-
-.severity-high {
-  background: #fdecec;
-  color: var(--danger);
-  border-color: #f5c6c1;
-}
-
-.badge.tag-ok,
-.trace-completed {
-  background: #e9f7f0;
-  color: var(--ok);
-  border-color: #bfe6d1;
-}
-
-.badge.tag-missing,
-.trace-failed {
-  background: #fdecec;
-  color: var(--danger);
-  border-color: #f5c6c1;
-}
-
-.trace-skipped {
-  background: #eef0f4;
-  color: var(--muted);
-}
-
-.action-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 14px 0 4px;
-}
-
-/* Trend chart */
-.trend {
-  position: relative;
-  margin: 12px 0 8px;
-  padding-top: 20px;
-}
-
-.trend-bars {
-  display: flex;
-  align-items: flex-end;
-  gap: 10px;
-  height: 190px;
-  border-bottom: 1px solid var(--border);
-}
-
-.trend-column {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  align-items: center;
-  height: 100%;
-  min-width: 0;
-}
-
-.trend-value {
-  font-size: 10px;
-  color: var(--muted);
-  white-space: nowrap;
-}
-
-.trend-bar {
-  width: 70%;
-  background: #9fb6e8;
-  border-radius: 3px 3px 0 0;
-  min-height: 2px;
-}
-
-.trend-bar.current {
-  background: var(--primary);
-}
-
-.trend-label {
-  font-size: 10px;
-  color: var(--muted);
-  margin-top: 4px;
-  text-align: center;
-}
-
-.trend-baseline {
-  position: absolute;
-  left: 0;
-  right: 0;
-  border-top: 1px dashed #b42318;
-  font-size: 10px;
-  color: #b42318;
-  text-align: right;
-  pointer-events: none;
-}
-
-/* Tables */
-.table-scroll {
-  width: 100%;
-  overflow-x: auto;
-}
-
-.data-table {
-  width: 100%;
-  border-collapse: collapse;
-  margin-top: 8px;
-  font-size: 12.5px;
-}
-
-.data-table th,
-.data-table td {
-  text-align: left;
-  padding: 7px 8px;
-  border-bottom: 1px solid var(--border);
-  vertical-align: top;
-}
-
-.data-table th {
-  color: var(--muted);
-  font-weight: 600;
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
-.data-table tbody tr:hover {
-  background: #fafbfe;
-}
-
-tr.highlight-row {
-  background: #f0f4ff;
-}
-
-/* Notes */
-.note {
-  margin: 10px 0 0;
-  padding: 9px 11px;
-  border-radius: 6px;
-  font-size: 12.5px;
-}
-
-.note.warning {
-  background: #fff6ec;
-  border: 1px solid #f3d4a8;
-  color: #7c4a00;
-}
-
-.banner.error {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border-radius: 6px;
-  background: #fdecec;
-  border: 1px solid #f5c6c1;
-  color: var(--danger);
-}
-
-/* Decision */
-.decision-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.headline {
-  font-size: 15px;
-  font-weight: 600;
-  margin: 4px 0 10px;
-}
-
-.narrative {
-  margin: 0;
-  padding-left: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.narrative.limitations li {
-  color: var(--warn);
-}
-
-.narrative.guardrails li {
-  color: var(--muted);
-  font-size: 12.5px;
-}
-
-.rule-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.rule {
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--warn);
-  border-radius: 6px;
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.rule-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.rule p {
-  margin: 0;
-}
-
-/* Trace step badge (used in the workflow console) */
-.trace-step {
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: var(--primary);
-  color: #fff;
-  font-size: 11px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-
-/* Definition list and progress */
-.definition-list {
-  margin: 12px 0 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 10px;
-}
-
-.definition-list dt {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--muted);
-}
-
-.definition-list dd {
-  margin: 2px 0 0;
-  font-weight: 500;
-}
-
-.progress {
-  height: 10px;
-  background: #eef0f4;
-  border-radius: 999px;
-  overflow: hidden;
-  margin-top: 12px;
-}
-
-.progress-fill {
-  height: 100%;
-  background: var(--primary);
-}
-
-.progress-fill.over {
-  background: var(--danger);
-}
-
-.progress-caption {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12px;
-  margin-top: 6px;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-/* Form */
-.event-form {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 10px;
-  margin-top: 12px;
-}
-
-.event-form label {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.event-form input[type="text"],
-.event-form input[type="number"],
-.event-form input[type="date"],
-.event-form input:not([type]) {
-  padding: 7px 9px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  font: inherit;
-  color: var(--text);
-  background: #fff;
-}
-
-.event-form label.checkbox {
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-  color: var(--text);
-  align-self: end;
-  padding-bottom: 8px;
-}
-
-.event-form .full {
-  grid-column: 1 / -1;
-}
-
-.form-actions {
-  grid-column: 1 / -1;
-}
-
-/* Workflow console */
-.score-hint {
-  margin: 8px 0 0;
-}
-
-.flow {
-  list-style: none;
-  margin: 8px 0 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.flow-step {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-}
-
-.flow-marker {
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: var(--chip-bg);
-  color: var(--primary-dark);
-  font-size: 11px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  margin-top: 1px;
-}
-
-.flow-step.done .flow-marker {
-  background: var(--ok);
-  color: #fff;
-}
-
-.flow-step.skipped .flow-marker {
-  background: var(--warn);
-  color: #fff;
-}
-
-.flow-body {
-  min-width: 0;
-}
-
-.flow-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.flow-detail {
-  margin: 2px 0 0;
-  overflow-wrap: anywhere;
-}
-
-.context-table tr.context-empty td {
-  color: var(--muted);
-}
-
-.context-table td code {
-  white-space: nowrap;
-}
-
-.agent-timeline {
-  list-style: none;
-  margin: 10px 0 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.agent-step {
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 12px;
-}
-
-.agent-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.agent-responsibility {
-  margin: 8px 0 0;
-}
-
-.agent-io {
-  margin: 4px 0 0;
-}
-
-.agent-summary {
-  margin: 4px 0 8px;
-}
-
-.fact-list {
-  margin: 4px 0 8px;
-  padding-left: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 12px;
-}
-
-.agent-output {
-  margin-top: 4px;
-}
-
-.agent-output summary {
-  cursor: pointer;
-  font-size: 12px;
-  color: var(--primary);
-}
-
-.json-output {
-  margin: 6px 0 0;
-  padding: 10px;
-  background: #fafbfe;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  font-family: "Cascadia Mono", "Consolas", monospace;
-  font-size: 11.5px;
-  line-height: 1.45;
-  overflow: auto;
-  max-height: 320px;
-  white-space: pre;
-}
-
-@media (max-width: 1100px) {
-  .layout {
-    grid-template-columns: 1fr;
-  }
-
-  .two-column {
-    grid-template-columns: 1fr;
-  }
-}
-
-@media (max-width: 640px) {
-  .app {
-    padding: 12px 10px 40px;
-  }
-
-  .card {
-    padding: 12px;
-  }
-
-  .data-table th,
-  .data-table td {
-    padding: 6px;
-  }
-
-  .context-table td code {
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-}
 </file>
 
 <file path="frontend/src/types.ts">
@@ -5355,31 +4267,6 @@ export interface FinOpsPolicy {
 </html>
 </file>
 
-<file path="frontend/package.json">
-{
-  "name": "aa014-cloud-cost-intelligence-frontend",
-  "private": true,
-  "version": "1.2.0",
-  "type": "module",
-  "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
-    "preview": "vite preview --port 4173"
-  },
-  "dependencies": {
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1"
-  },
-  "devDependencies": {
-    "@types/react": "^18.3.12",
-    "@types/react-dom": "^18.3.1",
-    "@vitejs/plugin-react": "^4.3.4",
-    "typescript": "^5.6.3",
-    "vite": "^5.4.11"
-  }
-}
-</file>
-
 <file path="frontend/tsconfig.json">
 {
   "compilerOptions": {
@@ -5400,323 +4287,6 @@ export interface FinOpsPolicy {
   },
   "include": ["src", "vite.config.ts"]
 }
-</file>
-
-<file path="frontend/vite.config.ts">
-import { defineConfig } from "vite";
-import react from "@vitejs/plugin-react";
-
-// Vite runs in Node, so `process.env` is available at config time. Declared
-// here so the config type-checks without @types/node.
-declare const process: { env: Record<string, string | undefined> };
-
-// Default target is the local backend on port 8000. Set AA014_API_TARGET when
-// another service already uses that port.
-const apiTarget = process.env.AA014_API_TARGET ?? "http://127.0.0.1:8000";
-
-export default defineConfig({
-  plugins: [react()],
-  server: {
-    host: "127.0.0.1",
-    port: 5173,
-    proxy: {
-      "/api": { target: apiTarget, changeOrigin: true },
-      "/health": { target: apiTarget, changeOrigin: true },
-    },
-  },
-});
-</file>
-
-<file path=".gitignore">
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-.pytest_cache/
-
-# Node
-node_modules/
-dist/
-
-# Local environment files and databases
-.env
-.env.*
-!.env.example
-*.db
-*.sqlite
-*.sqlite3
-.DS_Store
-</file>
-
-<file path="README.md">
-# AA014 - Cloud Cost Anomaly Review Intelligence
-
-Deterministic Agentic AI MVP for Cloud FinOps (RealRails Batch 2, Phase 1.1).
-
-A cost snapshot enters the system, five domain agents produce structured
-findings, a deterministic decision engine evaluates every business rule, and
-the workflow returns all applicable recommendations with grounded evidence and
-an audit record.
-
-```text
-Business input (cost snapshot)
-  -> Cost Intake Agent (validation + normalisation)
-  -> Variance Agent (absolute / percentage variance, severity band)
-  -> Ownership & Tagging Agent (owner + required cost-allocation tags)
-  -> Budget & Change Agent (budget breach + planned-change context)
-  -> FinOps Decision Agent (deterministic rules, all actions kept)
-  -> Explanation + evidence
-  -> Audit record
-  -> React UI
-```
-
-## Stack
-
-- Backend: Python 3.11+, FastAPI, Pydantic v2, pytest
-- Frontend: React 18, Vite 5, TypeScript
-- Storage: in-memory workflow and audit stores (MVP only)
-- No LangGraph, no LLM, no RAG, no vector store, no cloud integration
-
-## Setup
-
-### Backend
-
-```bash
-cd backend
-python -m venv .venv
-# Windows (Git Bash)
-./.venv/Scripts/python.exe -m pip install -r requirements.txt
-# macOS / Linux
-# source .venv/bin/activate && pip install -r requirements.txt
-```
-
-Run the API:
-
-```bash
-cd backend
-./.venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
-```
-
-- API: http://127.0.0.1:8000
-- Swagger: http://127.0.0.1:8000/docs
-- Health: http://127.0.0.1:8000/health
-
-Run the tests (96 tests):
-
-```bash
-cd backend
-./.venv/Scripts/python.exe -m pytest
-```
-
-### Frontend
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-- UI: http://127.0.0.1:5173
-- The dev server proxies `/api` and `/health` to `http://127.0.0.1:8000`.
-
-Production build check: `npm run build`.
-
-## API endpoints
-
-| Method | Path | Purpose |
-|---|---|---|
-| GET | `/health` | Service health |
-| GET | `/api/policy` | Active deterministic policy (bands, required tags) |
-| GET | `/api/anomalies` | Seeded anomalies with historical spend |
-| GET | `/api/anomalies/{resource_id}` | One anomaly |
-| GET | `/api/scenarios` | Seeded sample scenarios |
-| POST | `/api/scenarios/{scenario_id}/run` | Run a sample scenario through the workflow |
-| POST | `/api/workflows` | Submit a cost event, run the workflow, return the context |
-| GET | `/api/workflows` | Recent workflow summaries |
-| GET | `/api/workflows/{workflow_id}` | Full workflow context |
-| GET | `/api/audit` | Audit records (newest first) |
-| GET | `/api/audit/{audit_id}` | One audit record |
-
-Example: run the simultaneous-findings scenario.
-
-```bash
-curl -X POST http://127.0.0.1:8000/api/scenarios/D_SIMULTANEOUS_FINDINGS/run
-```
-
-Example: submit a custom cost event.
-
-```bash
-curl -X POST http://127.0.0.1:8000/api/workflows \
-  -H "Content-Type: application/json" \
-  -d '{
-    "resource_id": "res-demo-1",
-    "resource_name": "demo-vm",
-    "resource_type": "Compute",
-    "cost_period_start": "2026-11-01",
-    "cost_period_end": "2026-11-30",
-    "baseline_cost": 10000,
-    "current_cost": 18000,
-    "budget_threshold": 12000,
-    "owner": null,
-    "tags": {"environment": "production"},
-    "planned_change": false
-  }'
-```
-
-## Agents
-
-| Agent | File | Responsibility | Output |
-|---|---|---|---|
-| Cost Intake Agent | `app/agents/cost_intake_agent.py` | Validate identifiers, cost period, numbers and baseline; normalise text fields | `ValidationOutput`, `validated_event` |
-| Variance Agent | `app/agents/variance_agent.py` | Absolute and percentage variance, direction, severity band from policy | `VarianceOutput` |
-| Ownership & Tagging Agent | `app/agents/ownership_tagging_agent.py` | Owner and required tag checks | `OwnershipOutput` |
-| Budget & Change Agent | `app/agents/budget_change_agent.py` | Budget breach, utilisation, planned-change context | `BudgetChangeOutput`, `change_context` |
-| FinOps Decision Agent | `app/agents/finops_decision_agent.py` | Evaluate every rule independently, keep every action | `DecisionOutput` |
-
-## Deterministic rules
-
-| Rule | Condition | Action |
-|---|---|---|
-| `R01_OWNER_MISSING` | No owner recorded | `TAGGING_FIX` |
-| `R02_REQUIRED_TAGS_MISSING` | Required tag missing | `TAGGING_FIX` |
-| `R03_BUDGET_THRESHOLD_BREACH` | Current spend > budget | `BUDGET_ESCALATION` |
-| `R04_LARGE_UNEXPLAINED_VARIANCE` | Increase >= HIGH band, no approved change | `INVESTIGATE_SPIKE` |
-| `R05_MODERATE_UNEXPLAINED_VARIANCE` | Increase in MEDIUM band, no approved change | `OWNER_REVIEW` |
-| `R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE` | Increase in MEDIUM/HIGH band with approved change | `OWNER_REVIEW` |
-| `R07_NO_FINDINGS` | No other rule triggered, input valid | `NO_ACTION` |
-| `R00_INPUT_VALIDATION_FAILED` | Validation failed | none (no actionable recommendation) |
-| `R90_WORKFLOW_INCOMPLETE` | An agent output is missing | none (no actionable recommendation) |
-
-There is no priority hierarchy. Every rule runs, no rule suppresses another,
-and all triggered rules and actions stay in the output. Actions are reported in
-a fixed order (`TAGGING_FIX`, `BUDGET_ESCALATION`, `INVESTIGATE_SPIKE`,
-`OWNER_REVIEW`, `NO_ACTION`) so identical input produces identical output.
-
-Guardrails: the system never shuts down, resizes or stops a resource, and has no
-billing or financial authority.
-
-## Sample scenarios
-
-| Scenario | Condition | Expected actions |
-|---|---|---|
-| A `A_EXPECTED_GROWTH` | +20%, approved change `CHG-1042` | `OWNER_REVIEW` |
-| B `B_UNEXPLAINED_SPIKE` | +80%, no recorded change | `INVESTIGATE_SPIKE` |
-| C `C_BUDGET_BREACH` | +15%, spend above budget | `BUDGET_ESCALATION` |
-| D `D_SIMULTANEOUS_FINDINGS` | No owner, missing tags, budget breach, +130% unexplained | `TAGGING_FIX`, `BUDGET_ESCALATION`, `INVESTIGATE_SPIKE` |
-| E `E_NO_ACTION` | +2.67%, complete metadata, within budget | `NO_ACTION` |
-| F `F_MODERATE_UNEXPLAINED` | +37.5%, no recorded change | `OWNER_REVIEW` |
-
-## Workflow console (Phase 1.2)
-
-The working application explains its own workflow. The **Workflow console**
-card is visible before a run and is filled with real run data after a run:
-
-- **Execution flow**: business input, context builder, run-scoped shared
-  workflow context, the domain agents, rules/scoring/evidence, decision,
-  explanation and audit, with the state of each stage for the current run.
-- **Run-scoped shared workflow context**: every context field, the component
-  that writes it, and its value in this run. The context is created per run
-  and is not permanent memory; the MVP keeps it in memory.
-- **Agent execution order and structured outputs**: each agent's
-  responsibility, the context keys it reads and writes, the input facts it
-  used, its output summary and its structured JSON output. Agents that did not
-  run (for example after invalid input) are marked as not executed.
-
-The existing cards show the recommendation (actions, priority, score, triggered
-rules and all evaluated rules), the explanation with evidence and limitations,
-and the audit reference.
-
-Where to find each answer in the application:
-
-| Reviewer question | Where to look |
-|---|---|
-| What starts this workflow? | Workflow console → Execution flow → Business input; the sample scenarios and the cost event form |
-| Which agents execute? | Workflow console → Agent execution order (status per agent) |
-| What is each agent responsible for? | Workflow console → Agent execution order → responsibility line |
-| What does each agent contribute? | Workflow console → Agent execution order → output summary and structured output (JSON); context table column “Written by” |
-| What is stored in the current workflow context? | Workflow console → Run-scoped shared workflow context |
-| Which rules or scores influence the decision? | FinOps recommendation → Triggered rules, all evaluated rules, priority and score |
-| Where is the final recommendation made? | FinOps recommendation (produced by the FinOps Decision Agent) |
-| What evidence explains the result? | Explanation → narrative, supporting evidence, limitations |
-| How can the run be audited? | Audit card, the Audit stage in the execution flow, and the audit trail table |
-
-## Project structure
-
-```text
-backend/
-  app/
-    main.py                    FastAPI app, CORS, health
-    config.py                  configurable FinOpsPolicy (thresholds, tags)
-    api/routes.py              HTTP endpoints
-    agents/                    five domain agents
-    models/                    cost event, agent outputs, context, explanation, audit, catalogue
-    services/
-      context_builder.py       run-scoped WorkflowContext
-      workflow_orchestrator.py sequencing, error handling
-      explanation_service.py   grounded explanation
-      evidence.py              evidence from agent outputs
-      audit_service.py         audit record builder
-      stores.py                in-memory workflow and audit stores
-      sample_data.py           seeded anomalies and scenarios
-  tests/                       96 pytest tests
-  requirements.txt
-frontend/
-  src/
-    App.tsx                    shell and data loading
-    api.ts                     typed API client
-    types.ts                   shared types
-    components/                anomaly list, detail, trend, ownership, budget,
-                               review result, workflow console, event form,
-                               audit trail
-  vite.config.ts               dev proxy to the backend
-```
-
-## Configuration
-
-Environment variables (read at process start):
-
-- `AA014_MEDIUM_VARIANCE_PERCENT` (default `20`)
-- `AA014_HIGH_VARIANCE_PERCENT` (default `50`)
-- `AA014_MAX_PERIOD_DAYS` (default `31`)
-- `AA014_REQUIRED_TAGS` (default `environment,team,cost_center`)
-
-The active policy is visible at `GET /api/policy`.
-
-## Assumptions
-
-The Product Bible does not fix numeric bands or several edge cases. These
-decisions are documented in code:
-
-1. Severity bands are 20% and 50% (kept from the existing project code) and are
-   configurable. Severity uses the absolute size of the change; direction is
-   reported separately and only increases trigger anomaly rules.
-2. An approved planned change is represented by `planned_change = true`.
-   `change_reference` is optional supporting evidence; when it is absent the
-   explanation reports that limitation.
-3. A missing owner or a missing tag is a business finding, not invalid input.
-   It must still produce a recommendation (`TAGGING_FIX`).
-4. Budget breach is strict: spend must be greater than the threshold.
-5. Moderate unexplained growth (`R05`) is routed to `OWNER_REVIEW`, because the
-   Product Bible names only "large unexplained variance" for investigation.
-   This keeps small valid changes at `NO_ACTION`.
-6. `baseline_cost` must be greater than zero, otherwise percentage variance
-   cannot be calculated and the input is rejected.
-7. Cost periods longer than 31 days are rejected; the MVP reviews monthly
-   snapshots.
-8. Invalid or incomplete workflows return no action list. A "reliable looking"
-   recommendation is never produced from bad data.
-
-## Known limitations
-
-- In-memory stores: workflows and audit records are lost on restart.
-- No authentication; single local analyst.
-- Seeded data only; no cloud billing integration.
-- Severity bands and the priority score are configuration and heuristics, not
-  financial forecasts.
-- The MVP does not model currency conversion, credits, discounts or commitment
-  accounting.
-- Future phases (LangGraph routing, controlled LLM summaries) are out of scope
-  for Phase 1.1.
 </file>
 
 <file path="backend/app/agents/budget_change_agent.py">
@@ -6514,59 +5084,6 @@ def build_context(
     )
 </file>
 
-<file path="backend/app/main.py">
-"""AA014 - Cloud Cost Anomaly Review Intelligence (FastAPI application)."""
-
-from __future__ import annotations
-
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-
-from app.api.routes import router
-
-APP_VERSION = "1.2.0"
-
-app = FastAPI(
-    title="AA014 - Cloud Cost Anomaly Review Intelligence",
-    description=(
-        "Deterministic FinOps anomaly review: cost intake, variance, ownership "
-        "and tagging, budget and change checks, then a deterministic decision "
-        "with explanation and audit."
-    ),
-    version=APP_VERSION,
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:4173",
-        "http://127.0.0.1:4173",
-    ],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-app.include_router(router)
-
-
-@app.get("/", tags=["AA014"])
-def root() -> dict:
-    return {
-        "service": "AA014 Cloud Cost Anomaly Review Intelligence",
-        "version": APP_VERSION,
-        "docs": "/docs",
-        "api": "/api",
-    }
-
-
-@app.get("/health", tags=["AA014"])
-def health_check() -> dict:
-    return {"status": "healthy", "service": "aa014", "version": APP_VERSION}
-</file>
-
 <file path="backend/tests/test_budget_change.py">
 from app.agents.budget_change_agent import build_change_context, run_budget_change_check
 
@@ -7167,6 +5684,2090 @@ uvicorn[standard]>=0.30,<1.0
 pydantic>=2.9,<3.0
 httpx>=0.27,<1.0
 pytest>=8.0,<9.0
+</file>
+
+<file path="frontend/src/components/AnomalyDetail.tsx">
+import type { AnomalyRecord, VarianceOutput } from "../types";
+import { CostTrend } from "./CostTrend";
+import { Field, SeverityBadge, formatMoney, formatSignedPercent } from "./ui";
+
+interface Props {
+  anomaly: AnomalyRecord;
+  variance: VarianceOutput | null;
+  onRunReview: () => void;
+  busy: boolean;
+}
+
+export function AnomalyDetail({ anomaly, variance, onRunReview, busy }: Props) {
+  const event = anomaly.event;
+  const absolute = event.current_cost - event.baseline_cost;
+  const percentage = (absolute / event.baseline_cost) * 100;
+  const budgetUtilisation =
+    (event.current_cost / event.budget_threshold) * 100;
+
+  return (
+    <section className="card">
+      <div className="card-header">
+        <div>
+          <h2>{event.resource_name}</h2>
+          <p className="muted small">
+            {event.resource_type} · {event.resource_id} · subscription{" "}
+            {event.subscription_id ?? "not recorded"}
+          </p>
+        </div>
+        <div className="card-header-actions">
+          <span className="muted small">
+            {event.cost_period_start} to {event.cost_period_end}
+          </span>
+          <button type="button" className="primary" onClick={onRunReview} disabled={busy}>
+            {busy ? "Running workflow..." : "Run anomaly review"}
+          </button>
+        </div>
+      </div>
+
+      <p className="description">{anomaly.description}</p>
+
+      <div className="kpi-grid">
+        <Field label="Baseline spend" value={formatMoney(event.baseline_cost, event.currency)} />
+        <Field label="Current spend" value={formatMoney(event.current_cost, event.currency)} />
+        <Field
+          label="Variance"
+          value={
+            <span className={absolute >= 0 ? "variance up" : "variance down"}>
+              {formatSignedPercent(percentage)}
+            </span>
+          }
+          hint={formatMoney(absolute, event.currency)}
+        />
+        <Field
+          label="Variance severity"
+          value={variance ? <SeverityBadge severity={variance.severity} /> : "not calculated"}
+          hint={
+            variance
+              ? `bands: MEDIUM >= ${variance.thresholds.medium_variance_percent}%, HIGH >= ${variance.thresholds.high_variance_percent}%`
+              : "run the review to calculate"
+          }
+        />
+        <Field
+          label="Budget"
+          value={formatMoney(event.budget_threshold, event.currency)}
+          hint={`${budgetUtilisation.toFixed(2)}% utilisation`}
+        />
+      </div>
+
+      <h3>Current and historical spending</h3>
+      <CostTrend
+        history={anomaly.history}
+        currentLabel={event.cost_period_start.slice(0, 7)}
+        currentCost={event.current_cost}
+        baselineCost={event.baseline_cost}
+        currency={event.currency}
+      />
+
+      <h3>Variance table</h3>
+      <div className="table-scroll">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Month</th>
+              <th>Spend</th>
+              <th>Change from previous month</th>
+            </tr>
+          </thead>
+          <tbody>
+            {anomaly.history.map((month, index) => {
+              const previous = anomaly.history[index - 1];
+              const change = previous
+                ? ((month.cost - previous.cost) / previous.cost) * 100
+                : null;
+              return (
+                <tr key={month.month}>
+                  <td>{month.month}</td>
+                  <td>{formatMoney(month.cost, event.currency)}</td>
+                  <td>{change === null ? "—" : formatSignedPercent(change)}</td>
+                </tr>
+              );
+            })}
+            <tr className="highlight-row">
+              <td>{event.cost_period_start.slice(0, 7)} (current)</td>
+              <td>{formatMoney(event.current_cost, event.currency)}</td>
+              <td>
+                <span className={absolute >= 0 ? "variance up" : "variance down"}>
+                  {formatSignedPercent(percentage)} vs baseline
+                </span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+</file>
+
+<file path="frontend/src/components/AuditTrail.tsx">
+import type { AuditRecord } from "../types";
+import { formatDateTime } from "./ui";
+
+interface Props {
+  records: AuditRecord[];
+  selectedAuditId: string | null;
+  onSelect: (auditId: string) => void;
+}
+
+export function AuditTrail({ records, selectedAuditId, onSelect }: Props) {
+  return (
+    <section className="card">
+      <h2>Audit trail</h2>
+      <p className="muted small">
+        In-memory audit records, newest first. Each run stores the input, agent
+        sequence, outputs, rules and the final recommendation.
+      </p>
+      {records.length === 0 ? (
+        <p className="muted small">No audit records yet. Run a review.</p>
+      ) : (
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Audit ID</th>
+                <th>Executed</th>
+                <th>Actions</th>
+                <th>Rules</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {records.map((record) => (
+                <tr
+                  key={record.audit_id}
+                  className={record.audit_id === selectedAuditId ? "highlight-row" : ""}
+                  onClick={() => onSelect(record.audit_id)}
+                >
+                  <td>
+                    <code>{record.audit_id}</code>
+                    <div className="muted small">{record.scenario_id ?? "custom input"}</div>
+                  </td>
+                  <td>{formatDateTime(record.executed_at)}</td>
+                  <td>{record.final_actions.join(", ") || "none"}</td>
+                  <td className="small">{record.triggered_rules.join(", ") || "none"}</td>
+                  <td>
+                    <span
+                      className={
+                        record.fallback_status === "NONE"
+                          ? "badge tag-ok"
+                          : "badge tag-missing"
+                      }
+                    >
+                      {record.status}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+</file>
+
+<file path="frontend/src/components/OwnershipPanel.tsx">
+import type { CostEvent, FinOpsPolicy, OwnershipOutput } from "../types";
+
+interface Props {
+  event: CostEvent;
+  ownership: OwnershipOutput | null;
+  policy: FinOpsPolicy | null;
+}
+
+export function OwnershipPanel({ event, ownership, policy }: Props) {
+  const requiredTags = ownership?.required_tags ?? policy?.required_tags ?? [];
+  const missingTags = ownership
+    ? ownership.missing_tags
+    : requiredTags.filter((tag) => !event.tags[tag]);
+  const ownerName = ownership ? ownership.owner : event.owner;
+
+  return (
+    <section className="card">
+      <h2>Ownership and tagging</h2>
+      <p className="muted small">
+        {ownership
+          ? "Result of the Ownership & Tagging Agent."
+          : "Recorded metadata. Run the review to verify it."}
+      </p>
+
+      <div className="kpi-grid compact">
+        <div className="field">
+          <span className="field-label">Owner</span>
+          <span className={ownerName ? "field-value" : "field-value missing"}>
+            {ownerName ?? "missing"}
+          </span>
+        </div>
+        <div className="field">
+          <span className="field-label">Required tags</span>
+          <span className={missingTags.length === 0 ? "field-value" : "field-value missing"}>
+            {missingTags.length === 0
+              ? "complete"
+              : `${missingTags.length} missing`}
+          </span>
+        </div>
+      </div>
+
+      <div className="table-scroll">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Required tag</th>
+              <th>Value</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {requiredTags.map((tag) => {
+              const value = event.tags[tag];
+              return (
+                <tr key={tag}>
+                  <td>{tag}</td>
+                  <td>{value ?? "—"}</td>
+                  <td>
+                    <span className={value ? "badge tag-ok" : "badge tag-missing"}>
+                      {value ? "present" : "missing"}
+                    </span>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {ownership && !ownership.is_compliant ? (
+        <p className="note warning">
+          Cost-allocation gaps: {ownership.missing_metadata.join(", ")}.
+        </p>
+      ) : null}
+    </section>
+  );
+}
+</file>
+
+<file path="frontend/src/components/ReviewResult.tsx">
+import type { Severity, WorkflowContext } from "../types";
+import {
+  ActionChip,
+  SeverityBadge,
+  formatDateTime,
+  formatMoney,
+} from "./ui";
+
+interface Props {
+  workflow: WorkflowContext;
+  onSelectAudit: (auditId: string) => void;
+  children?: React.ReactNode;
+}
+
+// Base score by variance severity (backend PRIORITY_SCORE_BASE), plus 10 per extra action.
+const SCORE_BASE: Record<Severity, number> = { LOW: 15, MEDIUM: 45, HIGH: 75 };
+
+export function ReviewResult({ workflow, onSelectAudit, children }: Props) {
+  const decision = workflow.final_recommendation;
+  const explanation = workflow.explanation;
+  const currency = workflow.cost_event.currency;
+
+  return (
+    <>
+      <section className="card decision">
+        <div className="card-header">
+          <div>
+            <h2>FinOps recommendation</h2>
+            <p className="muted small">
+              Workflow {workflow.workflow_id}
+              {workflow.scenario_id ? ` · ${workflow.scenario_id}` : ""} ·{" "}
+              {workflow.status}
+            </p>
+          </div>
+          {decision ? (
+            <div className="decision-meta">
+              <span className="muted small">Review priority</span>
+              <SeverityBadge severity={decision.priority} />
+              <span className="muted small">Score {decision.score}</span>
+            </div>
+          ) : null}
+        </div>
+
+        {decision &&
+        decision.decision_status === "RECOMMENDED" &&
+        workflow.variance_metrics ? (
+          <p className="muted small score-hint">
+            Priority is HIGH when BUDGET_ESCALATION or INVESTIGATE_SPIKE is
+            present, MEDIUM when TAGGING_FIX or OWNER_REVIEW is present, and LOW
+            otherwise. Score {decision.score} = base{" "}
+            {SCORE_BASE[workflow.variance_metrics.severity]} for{" "}
+            {workflow.variance_metrics.severity} variance size + 10 per extra
+            action beyond the first, capped at 100.
+          </p>
+        ) : null}
+
+        {decision === null ? (
+          <p className="note warning">No decision output was produced.</p>
+        ) : (
+          <>
+            <div className="action-row">
+              {decision.actions.length === 0 ? (
+                <span className="note warning">
+                  No recommendation ({decision.decision_status}).
+                </span>
+              ) : (
+                decision.actions.map((action) => (
+                  <ActionChip key={action} action={action} />
+                ))
+              )}
+            </div>
+            {!decision.is_actionable ? (
+              <p className="note warning">
+                The decision engine did not produce an actionable recommendation.
+                See the errors and validation result below.
+              </p>
+            ) : null}
+
+            <h3>Triggered rules</h3>
+            <ul className="rule-list">
+              {decision.rule_evaluations
+                .filter((rule) => rule.triggered)
+                .map((rule) => (
+                  <li key={rule.rule_id} className="rule triggered">
+                    <div className="rule-head">
+                      <code>{rule.rule_id}</code>
+                      <ActionChip action={rule.action} />
+                    </div>
+                    <p className="small muted">{rule.description}</p>
+                    <p>{rule.reason}</p>
+                  </li>
+                ))}
+              {decision.rule_evaluations.filter((rule) => rule.triggered).length ===
+              0 ? (
+                <li className="muted small">No rule was triggered.</li>
+              ) : null}
+            </ul>
+
+            <h3>All evaluated rules (no rule suppresses another)</h3>
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Rule</th>
+                    <th>Action</th>
+                    <th>Result</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {decision.rule_evaluations.map((rule) => (
+                    <tr key={rule.rule_id}>
+                      <td>
+                        <code>{rule.rule_id}</code>
+                        <div className="muted small">{rule.description}</div>
+                      </td>
+                      <td>{rule.action}</td>
+                      <td>
+                        <span className={rule.triggered ? "badge tag-missing" : "badge neutral"}>
+                          {rule.triggered ? "triggered" : "not triggered"}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </section>
+
+      {explanation ? (
+        <section className="card">
+          <h2>Explanation</h2>
+          <p className="headline">{explanation.headline}</p>
+          <ul className="narrative">
+            {explanation.narrative.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+
+          <h3>Supporting evidence</h3>
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Agent</th>
+                  <th>Metric</th>
+                  <th>Value</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody>
+                {explanation.evidence.map((item) => (
+                  <tr key={`${item.source_agent}-${item.metric}`}>
+                    <td>{item.source_agent}</td>
+                    <td>{item.metric}</td>
+                    <td>
+                      <strong>{item.value}</strong>
+                    </td>
+                    <td className="muted small">{item.detail}</td>
+                  </tr>
+                ))}
+                {explanation.evidence.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="muted small">
+                      No evidence was produced for this workflow.
+                    </td>
+                  </tr>
+                ) : null}
+              </tbody>
+            </table>
+          </div>
+
+          {explanation.limitations.length > 0 ? (
+            <>
+              <h3>Limitations and missing data</h3>
+              <ul className="narrative limitations">
+                {explanation.limitations.map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+            </>
+          ) : null}
+
+          <h3>Guardrails</h3>
+          <ul className="narrative guardrails">
+            {explanation.guardrails.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
+      {children}
+
+      <section className="card">
+        <h2>Audit</h2>
+        {workflow.audit_reference ? (
+          <button
+            type="button"
+            className="link-button"
+            onClick={() => onSelectAudit(workflow.audit_reference as string)}
+          >
+            Open audit record {workflow.audit_reference}
+          </button>
+        ) : (
+          <p className="muted small">No audit reference.</p>
+        )}
+        <dl className="definition-list">
+          <div>
+            <dt>Workflow ID</dt>
+            <dd>
+              <code>{workflow.workflow_id}</code>
+            </dd>
+          </div>
+          <div>
+            <dt>Submitted</dt>
+            <dd>{formatDateTime(workflow.submitted_at)}</dd>
+          </div>
+          <div>
+            <dt>Completed</dt>
+            <dd>
+              {workflow.completed_at ? formatDateTime(workflow.completed_at) : "—"}
+            </dd>
+          </div>
+          <div>
+            <dt>Agents executed</dt>
+            <dd>{workflow.agent_outputs.map((trace) => trace.agent).join(" → ")}</dd>
+          </div>
+          <div>
+            <dt>Audit reference</dt>
+            <dd className="small">
+              <code>{workflow.audit_reference ?? "not recorded"}</code>
+            </dd>
+          </div>
+          <div>
+            <dt>Errors</dt>
+            <dd>
+              {workflow.errors.length === 0
+                ? "none"
+                : workflow.errors.join(" | ")}
+            </dd>
+          </div>
+        </dl>
+        <p className="muted small">
+          Reviewed spend: {formatMoney(workflow.cost_event.current_cost, currency)}.
+          Audit records are stored in memory for this MVP.
+        </p>
+      </section>
+    </>
+  );
+}
+</file>
+
+<file path="frontend/src/App.tsx">
+import { useCallback, useEffect, useState } from "react";
+
+import { api } from "./api";
+import { AnomalyDetail } from "./components/AnomalyDetail";
+import { AnomalyList } from "./components/AnomalyList";
+import { AuditTrail } from "./components/AuditTrail";
+import { BudgetPanel } from "./components/BudgetPanel";
+import { EventForm } from "./components/EventForm";
+import { OwnershipPanel } from "./components/OwnershipPanel";
+import { ReviewResult } from "./components/ReviewResult";
+import { WorkflowConsole } from "./components/WorkflowConsole";
+import type {
+  AnomalyRecord,
+  AuditRecord,
+  CostEvent,
+  FinOpsPolicy,
+  ScenarioSummary,
+  WorkflowContext,
+} from "./types";
+
+export default function App() {
+  const [anomalies, setAnomalies] = useState<AnomalyRecord[]>([]);
+  const [scenarios, setScenarios] = useState<ScenarioSummary[]>([]);
+  const [policy, setPolicy] = useState<FinOpsPolicy | null>(null);
+  const [auditRecords, setAuditRecords] = useState<AuditRecord[]>([]);
+  const [selectedResourceId, setSelectedResourceId] = useState<string | null>(null);
+  const [workflow, setWorkflow] = useState<WorkflowContext | null>(null);
+  const [selectedAuditId, setSelectedAuditId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [online, setOnline] = useState<boolean | null>(null);
+
+  const refreshAudit = useCallback(async () => {
+    try {
+      setAuditRecords(await api.auditRecords());
+    } catch {
+      /* the main error banner already reports API problems */
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [anomalyList, scenarioList, policyValue] = await Promise.all([
+          api.anomalies(),
+          api.scenarios(),
+          api.policy(),
+        ]);
+        if (cancelled) {
+          return;
+        }
+        setAnomalies(anomalyList);
+        setScenarios(scenarioList);
+        setPolicy(policyValue);
+        setSelectedResourceId(anomalyList[0]?.resource_id ?? null);
+        setOnline(true);
+      } catch (loadError) {
+        if (!cancelled) {
+          setOnline(false);
+          setError(
+            loadError instanceof Error
+              ? `Cannot reach the API: ${loadError.message}`
+              : "Cannot reach the API.",
+          );
+        }
+      }
+      await refreshAudit();
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshAudit]);
+
+  const selectedAnomaly =
+    anomalies.find((anomaly) => anomaly.resource_id === selectedResourceId) ?? null;
+
+  const selectAnomaly = (resourceId: string) => {
+    setSelectedResourceId(resourceId);
+    setWorkflow(null);
+    setSelectedAuditId(null);
+    setError(null);
+  };
+
+  const runSelectedReview = async () => {
+    if (!selectedAnomaly) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const result = selectedAnomaly.scenario_id
+        ? await api.runScenario(selectedAnomaly.scenario_id)
+        : await api.submitWorkflow(selectedAnomaly.event);
+      setWorkflow(result);
+      await refreshAudit();
+    } catch (runError) {
+      setError(runError instanceof Error ? runError.message : "Workflow failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runScenario = async (scenarioId: string) => {
+    const scenario = scenarios.find((item) => item.scenario_id === scenarioId);
+    if (scenario) {
+      setSelectedResourceId(scenario.event.resource_id);
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await api.runScenario(scenarioId);
+      setWorkflow(result);
+      await refreshAudit();
+    } catch (runError) {
+      setError(runError instanceof Error ? runError.message : "Workflow failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitCustomEvent = async (event: CostEvent) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await api.submitWorkflow(event);
+      setWorkflow(result);
+      setSelectedResourceId(null);
+      await refreshAudit();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // The ownership and budget panels show the selected anomaly, or the last
+  // custom submission when no anomaly is selected.
+  const shownEvent = selectedAnomaly?.event ?? workflow?.cost_event ?? null;
+
+  return (
+    <div className="app">
+      <header className="app-header">
+        <div>
+          <h1>AA014 · Cloud Cost Anomaly Review</h1>
+          <p className="muted small">
+            Deterministic FinOps review: intake, variance, ownership, budget and
+            change, then a recommendation with evidence and audit.
+          </p>
+        </div>
+        <div className="header-meta">
+          <span className={`status-dot ${online ? "online" : "offline"}`} />
+          <span className="muted small">
+            {online === null ? "checking API" : online ? "API connected" : "API offline"}
+          </span>
+          {policy ? (
+            <span className="muted small">
+              · bands MEDIUM ≥ {policy.medium_variance_percent}% / HIGH ≥{" "}
+              {policy.high_variance_percent}%
+            </span>
+          ) : null}
+        </div>
+      </header>
+
+      {error ? <div className="banner error">{error}</div> : null}
+
+      <main className="layout">
+        <AnomalyList
+          anomalies={anomalies}
+          scenarios={scenarios}
+          selectedResourceId={selectedResourceId}
+          busy={busy}
+          onSelect={selectAnomaly}
+          onRunScenario={runScenario}
+        />
+
+        <div className="content">
+          {selectedAnomaly ? (
+            <AnomalyDetail
+              anomaly={selectedAnomaly}
+              variance={workflow?.variance_metrics ?? null}
+              onRunReview={runSelectedReview}
+              busy={busy}
+            />
+          ) : workflow ? (
+            <section className="card">
+              <h2>Custom submission: {workflow.cost_event.resource_name}</h2>
+              <p className="muted small">
+                {workflow.cost_event.resource_id} ·{" "}
+                {workflow.cost_event.cost_period_start} to{" "}
+                {workflow.cost_event.cost_period_end} · current spend{" "}
+                {workflow.cost_event.current_cost.toLocaleString("en-US")}{" "}
+                {workflow.cost_event.currency}
+              </p>
+            </section>
+          ) : (
+            <section className="card">
+              <h2>No anomaly selected</h2>
+              <p className="muted small">
+                Pick an anomaly on the left, or submit a cost event below.
+              </p>
+            </section>
+          )}
+
+          {shownEvent ? (
+            <div className="two-column">
+              <OwnershipPanel
+                event={shownEvent}
+                ownership={workflow?.ownership_status ?? null}
+                policy={policy}
+              />
+              <BudgetPanel event={shownEvent} budget={workflow?.budget_flags ?? null} />
+            </div>
+          ) : null}
+
+          {workflow ? (
+            <ReviewResult workflow={workflow} onSelectAudit={setSelectedAuditId}>
+              <WorkflowConsole workflow={workflow} policy={policy} />
+            </ReviewResult>
+          ) : (
+            <WorkflowConsole workflow={null} policy={policy} />
+          )}
+
+          <EventForm busy={busy} onSubmit={submitCustomEvent} />
+
+          <AuditTrail
+            records={auditRecords}
+            selectedAuditId={selectedAuditId}
+            onSelect={setSelectedAuditId}
+          />
+        </div>
+      </main>
+    </div>
+  );
+}
+</file>
+
+<file path="frontend/src/styles.css">
+:root {
+  --bg: #f4f6fa;
+  --surface: #ffffff;
+  --border: #dfe4ec;
+  --text: #1c2432;
+  --muted: #5f6b7d;
+  --primary: #1f4fd8;
+  --primary-dark: #173ba6;
+  --ok: #16794f;
+  --warn: #a04b00;
+  --danger: #b42318;
+  --chip-bg: #eef2fb;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+h1 {
+  font-size: 20px;
+  margin: 0 0 4px;
+}
+
+h2 {
+  font-size: 15px;
+  margin: 0 0 6px;
+}
+
+h3 {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin: 18px 0 8px;
+}
+
+code {
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 12px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.small {
+  font-size: 12px;
+}
+
+.app {
+  max-width: 1500px;
+  margin: 0 auto;
+  padding: 16px 20px 48px;
+}
+
+.app-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 8px 4px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.header-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.status-dot.online {
+  background: var(--ok);
+}
+
+.status-dot.offline {
+  background: var(--danger);
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  gap: 16px;
+  margin-top: 16px;
+  align-items: start;
+}
+
+.sidebar,
+.content {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.card-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.two-column {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.description {
+  margin: 10px 0 0;
+  color: var(--muted);
+}
+
+/* Buttons */
+button {
+  font: inherit;
+  cursor: pointer;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  padding: 8px 12px;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+button:hover:not(:disabled) {
+  border-color: var(--primary);
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+button.primary {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+  font-weight: 600;
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--primary-dark);
+}
+
+.link-button {
+  border: none;
+  background: none;
+  color: var(--primary);
+  padding: 0;
+  text-decoration: underline;
+}
+
+/* Anomaly list */
+.anomaly-list,
+.scenario-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.anomaly-item {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-left: 3px solid transparent;
+}
+
+.anomaly-item.selected {
+  border-left-color: var(--primary);
+  background: #f0f4ff;
+  border-color: var(--border);
+}
+
+.anomaly-name {
+  font-weight: 600;
+}
+
+.anomaly-numbers {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+
+.scenario-button {
+  width: 100%;
+  text-align: left;
+  font-size: 12px;
+}
+
+.variance.up {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.variance.down {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+/* KPI fields */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.kpi-grid.compact {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fafbfe;
+}
+
+.field-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.field-value {
+  font-weight: 600;
+}
+
+.field-value.missing {
+  color: var(--danger);
+}
+
+.field-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* Chips and badges */
+.chip {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.action-tagging-fix {
+  background: #fff4e5;
+  color: #8a4b00;
+  border-color: #f3d4a8;
+}
+
+.action-budget-escalation {
+  background: #fdecec;
+  color: var(--danger);
+  border-color: #f5c6c1;
+}
+
+.action-investigate-spike {
+  background: #efe9ff;
+  color: #4c2aa8;
+  border-color: #d6c9f7;
+}
+
+.action-owner-review {
+  background: #e8f1ff;
+  color: var(--primary-dark);
+  border-color: #c3d6f8;
+}
+
+.action-no-action {
+  background: #e9f7f0;
+  color: var(--ok);
+  border-color: #bfe6d1;
+}
+
+.badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+}
+
+.severity-low,
+.badge.neutral {
+  background: #eef0f4;
+  color: var(--muted);
+}
+
+.severity-medium {
+  background: #fff4e5;
+  color: var(--warn);
+  border-color: #f3d4a8;
+}
+
+.severity-high {
+  background: #fdecec;
+  color: var(--danger);
+  border-color: #f5c6c1;
+}
+
+.badge.tag-ok,
+.trace-completed {
+  background: #e9f7f0;
+  color: var(--ok);
+  border-color: #bfe6d1;
+}
+
+.badge.tag-missing,
+.trace-failed {
+  background: #fdecec;
+  color: var(--danger);
+  border-color: #f5c6c1;
+}
+
+.trace-skipped {
+  background: #eef0f4;
+  color: var(--muted);
+}
+
+.action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0 4px;
+}
+
+/* Trend chart */
+.trend {
+  margin: 14px 0 8px;
+}
+
+.trend-plot {
+  position: relative;
+  margin-top: 20px;
+  height: 190px;
+  border-bottom: 1px solid var(--border);
+}
+
+.trend-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  height: 100%;
+}
+
+.trend-column {
+  flex: 1;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  height: 100%;
+  min-width: 0;
+}
+
+.trend-bar {
+  position: relative;
+  width: 70%;
+  background: #9fb6e8;
+  border-radius: 3px 3px 0 0;
+  min-height: 2px;
+}
+
+.trend-bar.current {
+  background: var(--primary);
+}
+
+.trend-value {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+  margin-bottom: 3px;
+  padding: 0 3px;
+  background: var(--surface);
+  border-radius: 2px;
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.trend-labels {
+  display: flex;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.trend-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 10px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.trend-baseline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 1;
+  border-top: 1px dashed #b42318;
+  pointer-events: none;
+}
+
+.trend-baseline span {
+  position: absolute;
+  right: 0;
+  top: 0;
+  padding: 1px 4px;
+  background: var(--surface);
+  border-radius: 0 0 3px 3px;
+  font-size: 10px;
+  line-height: 1.2;
+  color: #b42318;
+  white-space: nowrap;
+}
+
+/* Tables */
+.table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 8px;
+  font-size: 12.5px;
+}
+
+.data-table th,
+.data-table td {
+  text-align: left;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.data-table th {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.data-table tbody tr:hover {
+  background: #fafbfe;
+}
+
+tr.highlight-row {
+  background: #f0f4ff;
+}
+
+/* Notes */
+.note {
+  margin: 10px 0 0;
+  padding: 9px 11px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+
+.note.warning {
+  background: #fff6ec;
+  border: 1px solid #f3d4a8;
+  color: #7c4a00;
+}
+
+.banner.error {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: #fdecec;
+  border: 1px solid #f5c6c1;
+  color: var(--danger);
+}
+
+/* Decision */
+.decision-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.headline {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 4px 0 10px;
+}
+
+.narrative {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.narrative.limitations li {
+  color: var(--warn);
+}
+
+.narrative.guardrails li {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.rule-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rule {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warn);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rule-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rule p {
+  margin: 0;
+}
+
+/* Trace step badge (used in the workflow console) */
+.trace-step {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--primary);
+  color: #fff;
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+
+/* Definition list and progress */
+.definition-list {
+  margin: 12px 0 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+}
+
+.definition-list dt {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.definition-list dd {
+  margin: 2px 0 0;
+  font-weight: 500;
+}
+
+.progress {
+  height: 10px;
+  background: #eef0f4;
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 12px;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--primary);
+}
+
+.progress-fill.over {
+  background: var(--danger);
+}
+
+.progress-caption {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  margin-top: 6px;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* Form */
+.event-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.event-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.event-form input[type="text"],
+.event-form input[type="number"],
+.event-form input[type="date"],
+.event-form input:not([type]) {
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+  color: var(--text);
+  background: #fff;
+}
+
+.event-form label.checkbox {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  align-self: end;
+  padding-bottom: 8px;
+}
+
+.event-form .full {
+  grid-column: 1 / -1;
+}
+
+.form-actions {
+  grid-column: 1 / -1;
+}
+
+/* Workflow console */
+.score-hint {
+  margin: 8px 0 0;
+}
+
+.flow {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.flow-step {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+
+.flow-marker {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--chip-bg);
+  color: var(--primary-dark);
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  margin-top: 1px;
+}
+
+.flow-step.completed .flow-marker {
+  background: var(--ok);
+  color: #fff;
+}
+
+.flow-step.partially_completed .flow-marker {
+  background: var(--warn);
+  color: #fff;
+}
+
+.flow-step.failed .flow-marker {
+  background: var(--danger);
+  color: #fff;
+}
+
+.flow-step.not_executed .flow-marker {
+  background: #8a94a6;
+  color: #fff;
+}
+
+.flow-body {
+  min-width: 0;
+}
+
+.flow-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.flow-detail {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.context-table tr.context-empty td {
+  color: var(--muted);
+}
+
+.context-table td code {
+  white-space: nowrap;
+}
+
+.agent-timeline {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agent-step {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 12px;
+}
+
+.agent-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.agent-responsibility {
+  margin: 8px 0 0;
+}
+
+.agent-io {
+  margin: 4px 0 0;
+}
+
+.agent-summary {
+  margin: 4px 0 8px;
+}
+
+.fact-list {
+  margin: 4px 0 8px;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+
+.agent-output {
+  margin-top: 4px;
+}
+
+.agent-output summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--primary);
+}
+
+.json-output {
+  margin: 6px 0 0;
+  padding: 10px;
+  background: #fafbfe;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow: auto;
+  max-height: 320px;
+  white-space: pre;
+}
+
+@media (max-width: 1100px) {
+  .layout {
+    grid-template-columns: 1fr;
+  }
+
+  .two-column {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .app {
+    padding: 12px 10px 40px;
+  }
+
+  .card {
+    padding: 12px;
+  }
+
+  .data-table th,
+  .data-table td {
+    padding: 6px;
+  }
+
+  .context-table td code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+</file>
+
+<file path="frontend/package.json">
+{
+  "name": "aa014-cloud-cost-intelligence-frontend",
+  "private": true,
+  "version": "1.2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4173",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11"
+  }
+}
+</file>
+
+<file path="frontend/vite.config.ts">
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+// Vite runs in Node, so `process.env` is available at config time. Declared
+// here so the config type-checks without @types/node.
+declare const process: { env: Record<string, string | undefined> };
+
+// Default target is the local backend on port 8000. Set AA014_API_TARGET when
+// another service already uses that port.
+const apiTarget = process.env.AA014_API_TARGET ?? "http://127.0.0.1:8000";
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    host: "127.0.0.1",
+    port: 5173,
+    proxy: {
+      "/api": { target: apiTarget, changeOrigin: true },
+      "/health": { target: apiTarget, changeOrigin: true },
+    },
+  },
+});
+</file>
+
+<file path=".gitignore">
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+
+# Local environment files and databases
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+.DS_Store
+</file>
+
+<file path="README.md">
+# AA014 - Cloud Cost Anomaly Review Intelligence
+
+Deterministic Agentic AI MVP for Cloud FinOps (RealRails Batch 2, Phase 1.1).
+
+A cost snapshot enters the system, five domain agents produce structured
+findings, a deterministic decision engine evaluates every business rule, and
+the workflow returns all applicable recommendations with grounded evidence and
+an audit record.
+
+```text
+Business input (cost snapshot)
+  -> Cost Intake Agent (validation + normalisation)
+  -> Variance Agent (absolute / percentage variance, severity band)
+  -> Ownership & Tagging Agent (owner + required cost-allocation tags)
+  -> Budget & Change Agent (budget breach + planned-change context)
+  -> FinOps Decision Agent (deterministic rules, all actions kept)
+  -> Explanation + evidence
+  -> Audit record
+  -> React UI
+```
+
+## Stack
+
+- Backend: Python 3.11+, FastAPI, Pydantic v2, pytest
+- Frontend: React 18, Vite 5, TypeScript
+- Storage: in-memory workflow and audit stores (MVP only)
+- No LangGraph, no LLM, no RAG, no vector store, no cloud integration
+
+## Setup
+
+### Backend
+
+```bash
+cd backend
+python -m venv .venv
+# Windows (Git Bash)
+./.venv/Scripts/python.exe -m pip install -r requirements.txt
+# macOS / Linux
+# source .venv/bin/activate && pip install -r requirements.txt
+```
+
+Run the API:
+
+```bash
+cd backend
+./.venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+- API: http://127.0.0.1:8000
+- Swagger: http://127.0.0.1:8000/docs
+- Health: http://127.0.0.1:8000/health
+
+Run the tests (96 tests):
+
+```bash
+cd backend
+./.venv/Scripts/python.exe -m pytest
+```
+
+### Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+- UI: http://127.0.0.1:5173
+- The dev server proxies `/api` and `/health` to `http://127.0.0.1:8000`.
+
+Production build check: `npm run build`.
+
+Run the frontend tests:
+
+```bash
+cd frontend
+npm test
+```
+
+The tests use the built-in Node test runner with the existing `esbuild` and
+`react-dom` packages. No extra test dependency is added.
+
+## API endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | Service health |
+| GET | `/api/policy` | Active deterministic policy (bands, required tags) |
+| GET | `/api/anomalies` | Seeded anomalies with historical spend |
+| GET | `/api/anomalies/{resource_id}` | One anomaly |
+| GET | `/api/scenarios` | Seeded sample scenarios |
+| POST | `/api/scenarios/{scenario_id}/run` | Run a sample scenario through the workflow |
+| POST | `/api/workflows` | Submit a cost event, run the workflow, return the context |
+| GET | `/api/workflows` | Recent workflow summaries |
+| GET | `/api/workflows/{workflow_id}` | Full workflow context |
+| GET | `/api/audit` | Audit records (newest first) |
+| GET | `/api/audit/{audit_id}` | One audit record |
+
+Example: run the simultaneous-findings scenario.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/scenarios/D_SIMULTANEOUS_FINDINGS/run
+```
+
+Example: submit a custom cost event.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/workflows \
+  -H "Content-Type: application/json" \
+  -d '{
+    "resource_id": "res-demo-1",
+    "resource_name": "demo-vm",
+    "resource_type": "Compute",
+    "cost_period_start": "2026-11-01",
+    "cost_period_end": "2026-11-30",
+    "baseline_cost": 10000,
+    "current_cost": 18000,
+    "budget_threshold": 12000,
+    "owner": null,
+    "tags": {"environment": "production"},
+    "planned_change": false
+  }'
+```
+
+## Agents
+
+| Agent | File | Responsibility | Output |
+|---|---|---|---|
+| Cost Intake Agent | `app/agents/cost_intake_agent.py` | Validate identifiers, cost period, numbers and baseline; normalise text fields | `ValidationOutput`, `validated_event` |
+| Variance Agent | `app/agents/variance_agent.py` | Absolute and percentage variance, direction, severity band from policy | `VarianceOutput` |
+| Ownership & Tagging Agent | `app/agents/ownership_tagging_agent.py` | Owner and required tag checks | `OwnershipOutput` |
+| Budget & Change Agent | `app/agents/budget_change_agent.py` | Budget breach, utilisation, planned-change context | `BudgetChangeOutput`, `change_context` |
+| FinOps Decision Agent | `app/agents/finops_decision_agent.py` | Evaluate every rule independently, keep every action | `DecisionOutput` |
+
+## Deterministic rules
+
+| Rule | Condition | Action |
+|---|---|---|
+| `R01_OWNER_MISSING` | No owner recorded | `TAGGING_FIX` |
+| `R02_REQUIRED_TAGS_MISSING` | Required tag missing | `TAGGING_FIX` |
+| `R03_BUDGET_THRESHOLD_BREACH` | Current spend > budget | `BUDGET_ESCALATION` |
+| `R04_LARGE_UNEXPLAINED_VARIANCE` | Increase >= HIGH band, no approved change | `INVESTIGATE_SPIKE` |
+| `R05_MODERATE_UNEXPLAINED_VARIANCE` | Increase in MEDIUM band, no approved change | `OWNER_REVIEW` |
+| `R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE` | Increase in MEDIUM/HIGH band with approved change | `OWNER_REVIEW` |
+| `R07_NO_FINDINGS` | No other rule triggered, input valid | `NO_ACTION` |
+| `R00_INPUT_VALIDATION_FAILED` | Validation failed | none (no actionable recommendation) |
+| `R90_WORKFLOW_INCOMPLETE` | An agent output is missing | none (no actionable recommendation) |
+
+There is no priority hierarchy. Every rule runs, no rule suppresses another,
+and all triggered rules and actions stay in the output. Actions are reported in
+a fixed order (`TAGGING_FIX`, `BUDGET_ESCALATION`, `INVESTIGATE_SPIKE`,
+`OWNER_REVIEW`, `NO_ACTION`) so identical input produces identical output.
+
+Guardrails: the system never shuts down, resizes or stops a resource, and has no
+billing or financial authority.
+
+## Sample scenarios
+
+| Scenario | Condition | Expected actions |
+|---|---|---|
+| A `A_EXPECTED_GROWTH` | +20%, approved change `CHG-1042` | `OWNER_REVIEW` |
+| B `B_UNEXPLAINED_SPIKE` | +80%, no recorded change | `INVESTIGATE_SPIKE` |
+| C `C_BUDGET_BREACH` | +15%, spend above budget | `BUDGET_ESCALATION` |
+| D `D_SIMULTANEOUS_FINDINGS` | No owner, missing tags, budget breach, +130% unexplained | `TAGGING_FIX`, `BUDGET_ESCALATION`, `INVESTIGATE_SPIKE` |
+| E `E_NO_ACTION` | +2.67%, complete metadata, within budget | `NO_ACTION` |
+| F `F_MODERATE_UNEXPLAINED` | +37.5%, no recorded change | `OWNER_REVIEW` |
+
+## Workflow console (Phase 1.2)
+
+The working application explains its own workflow. The **Workflow console**
+card is visible before a run and is filled with real run data after a run:
+
+- **Execution flow**: business input, context builder, run-scoped shared
+  workflow context, the domain agents, rules/scoring/evidence, decision,
+  explanation and audit. Each stage shows its state for the current run:
+  `COMPLETED`, `PARTIALLY COMPLETED`, `FAILED`, `NOT EXECUTED` or `IDLE`.
+- **Run-scoped shared workflow context**: every context field, the component
+  that produces the value, the component that records it, and its value in
+  this run. The context is created per run and is not permanent memory; the
+  MVP keeps it in memory.
+- **Agent execution order and structured outputs**: the execution order,
+  each agent's responsibility, the input passed to it, the output returned
+  and recorded by the orchestrator, the run status, the summary and the
+  structured JSON output. Agents that did not run (for example after invalid
+  input) are marked as `NOT EXECUTED`.
+
+### Agent execution order and context updates
+
+The Context Builder initializes one run-scoped shared workflow context for
+each run. The orchestrator passes the required inputs and the active FinOps
+policy to the domain agents. Domain agents perform their assigned analysis and
+return structured outputs. The orchestrator records those outputs in the
+context. The FinOps Decision Agent receives the `WorkflowContext` directly and
+evaluates the available agent outputs.
+
+| Step | Agent | Receives | Returns | Recorded by |
+|---|---|---|---|---|
+| 1 | Cost Intake Agent | `cost_event`, policy | `validated_event`, `validation_result` | Orchestrator |
+| 2 | Variance Agent | `validated_event`, policy | `variance_metrics` | Orchestrator |
+| 3 | Ownership & Tagging Agent | `validated_event`, policy | `ownership_status` | Orchestrator |
+| 4 | Budget & Change Agent | `validated_event`, policy | `budget_flags`, `change_context` | Orchestrator |
+| 5 | FinOps Decision Agent | `WorkflowContext`, policy | `final_recommendation` | Orchestrator |
+
+The Context Builder also sets `workflow_id`, `scenario_id`, `cost_event` and
+`submitted_at`. The orchestrator sets `status`, `errors`, `agent_outputs`,
+`explanation`, `audit_reference` and `completed_at`. The explanation service
+produces the explanation and the audit service produces the audit record; the
+orchestrator records them in the context.
+
+`AgentTrace` stores the step, agent name, status, summary, structured output,
+start time and duration. It does not store an execution-time input snapshot.
+The console shows **relevant input reconstructed from workflow context** for
+each executed agent. These details are reconstructed from the final workflow
+state after the run, not a record of the exact input received at execution
+time.
+
+### Partial failures
+
+The Domain Agents stage status is derived from the recorded `agent_outputs`
+traces and the workflow state. It counts only the four domain agents (Cost
+Intake, Variance, Ownership & Tagging, Budget & Change). The FinOps Decision
+Agent is not included in this calculation. The console preserves the recorded
+execution order.
+
+| Condition | Domain Agents stage status |
+|---|---|
+| All four domain agents have `COMPLETED` traces | `COMPLETED` |
+| One or more domain agents `FAILED` and at least one domain agent `COMPLETED` | `PARTIALLY COMPLETED` |
+| Domain agents `FAILED` and none `COMPLETED` | `FAILED` |
+| Input validation failed (`INVALID_INPUT`) before domain-agent analysis | `NOT EXECUTED` |
+| No workflow has run | `IDLE` |
+
+Agents without a trace are shown as `NOT EXECUTED` in the agent timeline.
+
+The existing cards show the recommendation (actions, priority, score, triggered
+rules and all evaluated rules), the explanation with evidence and limitations,
+and the audit reference.
+
+Where to find each answer in the application:
+
+| Reviewer question | Where to look |
+|---|---|
+| What starts this workflow? | Workflow console → Execution flow → Business input; the sample scenarios and the cost event form |
+| Which agents execute? | Workflow console → Agent execution order (status per agent) |
+| What is each agent responsible for? | Workflow console → Agent execution order → responsibility line |
+| What does each agent contribute? | Workflow console → Agent execution order → output summary and structured output (JSON); context table columns “Produced by” and “Recorded by” |
+| What is stored in the current workflow context? | Workflow console → Run-scoped shared workflow context |
+| Which rules or scores influence the decision? | FinOps recommendation → Triggered rules, all evaluated rules, priority and score |
+| Where is the final recommendation made? | FinOps recommendation (produced by the FinOps Decision Agent) |
+| What evidence explains the result? | Explanation → narrative, supporting evidence, limitations |
+| How can the run be audited? | Audit card, the Audit stage in the execution flow, and the audit trail table |
+
+Frontend tests cover successful execution, invalid input, partial domain-agent
+failure and total domain-agent failure. Run them with `cd frontend && npm test`.
+
+## Project structure
+
+```text
+backend/
+  app/
+    main.py                    FastAPI app, CORS, health
+    config.py                  configurable FinOpsPolicy (thresholds, tags)
+    api/routes.py              HTTP endpoints
+    agents/                    five domain agents
+    models/                    cost event, agent outputs, context, explanation, audit, catalogue
+    services/
+      context_builder.py       run-scoped WorkflowContext
+      workflow_orchestrator.py sequencing, error handling
+      explanation_service.py   grounded explanation
+      evidence.py              evidence from agent outputs
+      audit_service.py         audit record builder
+      stores.py                in-memory workflow and audit stores
+      sample_data.py           seeded anomalies and scenarios
+  tests/                       96 pytest tests
+  requirements.txt
+frontend/
+  src/
+    App.tsx                    shell and data loading
+    api.ts                     typed API client
+    types.ts                   shared types
+    components/                anomaly list, detail, trend, ownership, budget,
+                               review result, workflow console, event form,
+                               audit trail
+  tests/                       workflow console tests (Node test runner)
+  vite.config.ts               dev proxy to the backend
+```
+
+## Configuration
+
+Environment variables (read at process start):
+
+- `AA014_MEDIUM_VARIANCE_PERCENT` (default `20`)
+- `AA014_HIGH_VARIANCE_PERCENT` (default `50`)
+- `AA014_MAX_PERIOD_DAYS` (default `31`)
+- `AA014_REQUIRED_TAGS` (default `environment,team,cost_center`)
+
+The active policy is visible at `GET /api/policy`.
+
+## Assumptions
+
+The Product Bible does not fix numeric bands or several edge cases. These
+decisions are documented in code:
+
+1. Severity bands are 20% and 50% (kept from the existing project code) and are
+   configurable. Severity uses the absolute size of the change; direction is
+   reported separately and only increases trigger anomaly rules.
+2. An approved planned change is represented by `planned_change = true`.
+   `change_reference` is optional supporting evidence; when it is absent the
+   explanation reports that limitation.
+3. A missing owner or a missing tag is a business finding, not invalid input.
+   It must still produce a recommendation (`TAGGING_FIX`).
+4. Budget breach is strict: spend must be greater than the threshold.
+5. Moderate unexplained growth (`R05`) is routed to `OWNER_REVIEW`, because the
+   Product Bible names only "large unexplained variance" for investigation.
+   This keeps small valid changes at `NO_ACTION`.
+6. `baseline_cost` must be greater than zero, otherwise percentage variance
+   cannot be calculated and the input is rejected.
+7. Cost periods longer than 31 days are rejected; the MVP reviews monthly
+   snapshots.
+8. Invalid or incomplete workflows return no action list. A "reliable looking"
+   recommendation is never produced from bad data.
+
+## Known limitations
+
+- In-memory stores: workflows and audit records are lost on restart.
+- No authentication; single local analyst.
+- Seeded data only; no cloud billing integration.
+- Severity bands and the priority score are configuration and heuristics, not
+  financial forecasts.
+- The MVP does not model currency conversion, credits, discounts or commitment
+  accounting.
+- Future phases (LangGraph routing, controlled LLM summaries) are out of scope
+  for Phase 1.1.
+</file>
+
+<file path="backend/app/main.py">
+"""AA014 - Cloud Cost Anomaly Review Intelligence (FastAPI application)."""
+
+from __future__ import annotations
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.routes import router
+
+APP_VERSION = "1.2.0"
+
+app = FastAPI(
+    title="AA014 - Cloud Cost Anomaly Review Intelligence",
+    description=(
+        "Deterministic FinOps anomaly review: cost intake, variance, ownership "
+        "and tagging, budget and change checks, then a deterministic decision "
+        "with explanation and audit."
+    ),
+    version=APP_VERSION,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    ],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(router)
+
+
+@app.get("/", tags=["AA014"])
+def root() -> dict:
+    return {
+        "service": "AA014 Cloud Cost Anomaly Review Intelligence",
+        "version": APP_VERSION,
+        "docs": "/docs",
+        "api": "/api",
+    }
+
+
+@app.get("/health", tags=["AA014"])
+def health_check() -> dict:
+    return {"status": "healthy", "service": "aa014", "version": APP_VERSION}
 </file>
 
 </files>

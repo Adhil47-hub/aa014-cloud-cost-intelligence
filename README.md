@@ -70,6 +70,16 @@ npm run dev
 
 Production build check: `npm run build`.
 
+Run the frontend tests:
+
+```bash
+cd frontend
+npm test
+```
+
+The tests use the built-in Node test runner with the existing `esbuild` and
+`react-dom` packages. No extra test dependency is added.
+
 ## API endpoints
 
 | Method | Path | Purpose |
@@ -162,14 +172,65 @@ card is visible before a run and is filled with real run data after a run:
 
 - **Execution flow**: business input, context builder, run-scoped shared
   workflow context, the domain agents, rules/scoring/evidence, decision,
-  explanation and audit, with the state of each stage for the current run.
+  explanation and audit. Each stage shows its state for the current run:
+  `COMPLETED`, `PARTIALLY COMPLETED`, `FAILED`, `NOT EXECUTED` or `IDLE`.
 - **Run-scoped shared workflow context**: every context field, the component
-  that writes it, and its value in this run. The context is created per run
-  and is not permanent memory; the MVP keeps it in memory.
-- **Agent execution order and structured outputs**: each agent's
-  responsibility, the context keys it reads and writes, the input facts it
-  used, its output summary and its structured JSON output. Agents that did not
-  run (for example after invalid input) are marked as not executed.
+  that produces the value, the component that records it, and its value in
+  this run. The context is created per run and is not permanent memory; the
+  MVP keeps it in memory.
+- **Agent execution order and structured outputs**: the execution order,
+  each agent's responsibility, the input passed to it, the output returned
+  and recorded by the orchestrator, the run status, the summary and the
+  structured JSON output. Agents that did not run (for example after invalid
+  input) are marked as `NOT EXECUTED`.
+
+### Agent execution order and context updates
+
+The Context Builder initializes one run-scoped shared workflow context for
+each run. The orchestrator passes the required inputs and the active FinOps
+policy to the domain agents. Domain agents perform their assigned analysis and
+return structured outputs. The orchestrator records those outputs in the
+context. The FinOps Decision Agent receives the `WorkflowContext` directly and
+evaluates the available agent outputs.
+
+| Step | Agent | Receives | Returns | Recorded by |
+|---|---|---|---|---|
+| 1 | Cost Intake Agent | `cost_event`, policy | `validated_event`, `validation_result` | Orchestrator |
+| 2 | Variance Agent | `validated_event`, policy | `variance_metrics` | Orchestrator |
+| 3 | Ownership & Tagging Agent | `validated_event`, policy | `ownership_status` | Orchestrator |
+| 4 | Budget & Change Agent | `validated_event`, policy | `budget_flags`, `change_context` | Orchestrator |
+| 5 | FinOps Decision Agent | `WorkflowContext`, policy | `final_recommendation` | Orchestrator |
+
+The Context Builder also sets `workflow_id`, `scenario_id`, `cost_event` and
+`submitted_at`. The orchestrator sets `status`, `errors`, `agent_outputs`,
+`explanation`, `audit_reference` and `completed_at`. The explanation service
+produces the explanation and the audit service produces the audit record; the
+orchestrator records them in the context.
+
+`AgentTrace` stores the step, agent name, status, summary, structured output,
+start time and duration. It does not store an execution-time input snapshot.
+The console shows **relevant input reconstructed from workflow context** for
+each executed agent. These details are reconstructed from the final workflow
+state after the run, not a record of the exact input received at execution
+time.
+
+### Partial failures
+
+The Domain Agents stage status is derived from the recorded `agent_outputs`
+traces and the workflow state. It counts only the four domain agents (Cost
+Intake, Variance, Ownership & Tagging, Budget & Change). The FinOps Decision
+Agent is not included in this calculation. The console preserves the recorded
+execution order.
+
+| Condition | Domain Agents stage status |
+|---|---|
+| All four domain agents have `COMPLETED` traces | `COMPLETED` |
+| One or more domain agents `FAILED` and at least one domain agent `COMPLETED` | `PARTIALLY COMPLETED` |
+| Domain agents `FAILED` and none `COMPLETED` | `FAILED` |
+| Input validation failed (`INVALID_INPUT`) before domain-agent analysis | `NOT EXECUTED` |
+| No workflow has run | `IDLE` |
+
+Agents without a trace are shown as `NOT EXECUTED` in the agent timeline.
 
 The existing cards show the recommendation (actions, priority, score, triggered
 rules and all evaluated rules), the explanation with evidence and limitations,
@@ -182,12 +243,15 @@ Where to find each answer in the application:
 | What starts this workflow? | Workflow console → Execution flow → Business input; the sample scenarios and the cost event form |
 | Which agents execute? | Workflow console → Agent execution order (status per agent) |
 | What is each agent responsible for? | Workflow console → Agent execution order → responsibility line |
-| What does each agent contribute? | Workflow console → Agent execution order → output summary and structured output (JSON); context table column “Written by” |
+| What does each agent contribute? | Workflow console → Agent execution order → output summary and structured output (JSON); context table columns “Produced by” and “Recorded by” |
 | What is stored in the current workflow context? | Workflow console → Run-scoped shared workflow context |
 | Which rules or scores influence the decision? | FinOps recommendation → Triggered rules, all evaluated rules, priority and score |
 | Where is the final recommendation made? | FinOps recommendation (produced by the FinOps Decision Agent) |
 | What evidence explains the result? | Explanation → narrative, supporting evidence, limitations |
 | How can the run be audited? | Audit card, the Audit stage in the execution flow, and the audit trail table |
+
+Frontend tests cover successful execution, invalid input, partial domain-agent
+failure and total domain-agent failure. Run them with `cd frontend && npm test`.
 
 ## Project structure
 
@@ -217,6 +281,7 @@ frontend/
     components/                anomaly list, detail, trend, ownership, budget,
                                review result, workflow console, event form,
                                audit trail
+  tests/                       workflow console tests (Node test runner)
   vite.config.ts               dev proxy to the backend
 ```
 

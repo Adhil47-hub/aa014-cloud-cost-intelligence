@@ -1,11 +1,15 @@
-import type { FinOpsPolicy, WorkflowContext } from "../types";
+import type {
+  AgentTrace,
+  FinOpsPolicy,
+  WorkflowContext,
+} from "../types";
 import { formatDateTime, formatMoney, formatSignedPercent } from "./ui";
 
 interface AgentInfo {
   name: string;
   responsibility: string;
-  reads: string[];
-  writes: string[];
+  inputs: string;
+  output: string;
 }
 
 // Names match the AGENT_NAME constants in backend/app/agents/*.
@@ -14,65 +18,93 @@ const AGENTS: AgentInfo[] = [
     name: "Cost Intake Agent",
     responsibility:
       "Validates and normalises the cost event: identifiers, cost period, baseline and numeric fields.",
-    reads: ["cost_event"],
-    writes: ["validated_event", "validation_result"],
+    inputs:
+      "cost_event and the active FinOps policy, passed by the orchestrator.",
+    output:
+      "returns validated_event and validation_result; the orchestrator records both in the context.",
   },
   {
     name: "Variance Agent",
     responsibility:
       "Calculates the absolute and percentage variance and assigns the severity band from the active policy.",
-    reads: ["validated_event"],
-    writes: ["variance_metrics"],
+    inputs:
+      "validated_event and the active FinOps policy, passed by the orchestrator.",
+    output:
+      "returns variance_metrics; the orchestrator records it in the context.",
   },
   {
     name: "Ownership & Tagging Agent",
     responsibility:
       "Checks that the resource has a recorded owner and every required cost-allocation tag.",
-    reads: ["validated_event"],
-    writes: ["ownership_status"],
+    inputs:
+      "validated_event and the active FinOps policy, passed by the orchestrator.",
+    output:
+      "returns ownership_status; the orchestrator records it in the context.",
   },
   {
     name: "Budget & Change Agent",
     responsibility:
-      "Compares current spend with the budget threshold and records the known planned-change context.",
-    reads: ["validated_event"],
-    writes: ["budget_flags", "change_context"],
+      "Compares current spend with the budget threshold and produces the known planned-change context.",
+    inputs:
+      "validated_event and the active FinOps policy, passed by the orchestrator.",
+    output:
+      "returns budget_flags and change_context; the orchestrator records both in the context.",
   },
   {
     name: "FinOps Decision Agent",
     responsibility:
       "Evaluates every deterministic rule independently and keeps all applicable actions with evidence, priority and score.",
-    reads: [
-      "validation_result",
-      "variance_metrics",
-      "ownership_status",
-      "budget_flags",
-    ],
-    writes: ["final_recommendation"],
+    inputs:
+      "the WorkflowContext directly, plus the active FinOps policy. It evaluates the available agent outputs in the context.",
+    output:
+      "returns final_recommendation; the orchestrator records it in the context.",
   },
 ];
 
 const DECISION_AGENT_NAME = "FinOps Decision Agent";
 
+// The four domain agents. The FinOps Decision Agent is not counted in the
+// Domain Agents stage status.
+const DOMAIN_AGENT_NAMES: string[] = AGENTS.filter(
+  (agent) => agent.name !== DECISION_AGENT_NAME,
+).map((agent) => agent.name);
+
 // One entry per field of WorkflowContext (backend/app/models/workflow_context.py).
-const CONTEXT_FIELDS: { field: string; writer: string }[] = [
-  { field: "workflow_id", writer: "Context Builder" },
-  { field: "scenario_id", writer: "Context Builder" },
-  { field: "status", writer: "Orchestrator" },
-  { field: "cost_event", writer: "Context Builder" },
-  { field: "validated_event", writer: "Cost Intake Agent" },
-  { field: "validation_result", writer: "Cost Intake Agent" },
-  { field: "variance_metrics", writer: "Variance Agent" },
-  { field: "ownership_status", writer: "Ownership & Tagging Agent" },
-  { field: "budget_flags", writer: "Budget & Change Agent" },
-  { field: "change_context", writer: "Budget & Change Agent" },
-  { field: "agent_outputs", writer: "Orchestrator" },
-  { field: "final_recommendation", writer: "FinOps Decision Agent" },
-  { field: "explanation", writer: "Explanation service" },
-  { field: "audit_reference", writer: "Audit service" },
-  { field: "errors", writer: "Orchestrator" },
-  { field: "submitted_at", writer: "Context Builder" },
-  { field: "completed_at", writer: "Orchestrator" },
+// The producer creates the value; the recorder stores it in the context.
+const CONTEXT_FIELDS: {
+  field: string;
+  producer: string;
+  recorder: string;
+}[] = [
+  { field: "workflow_id", producer: "Context Builder", recorder: "Context Builder" },
+  { field: "scenario_id", producer: "Context Builder", recorder: "Context Builder" },
+  { field: "status", producer: "Orchestrator", recorder: "Orchestrator" },
+  { field: "cost_event", producer: "Business input", recorder: "Context Builder" },
+  { field: "validated_event", producer: "Cost Intake Agent", recorder: "Orchestrator" },
+  { field: "validation_result", producer: "Cost Intake Agent", recorder: "Orchestrator" },
+  { field: "variance_metrics", producer: "Variance Agent", recorder: "Orchestrator" },
+  {
+    field: "ownership_status",
+    producer: "Ownership & Tagging Agent",
+    recorder: "Orchestrator",
+  },
+  { field: "budget_flags", producer: "Budget & Change Agent", recorder: "Orchestrator" },
+  { field: "change_context", producer: "Budget & Change Agent", recorder: "Orchestrator" },
+  {
+    field: "agent_outputs",
+    producer: "Orchestrator (execution trace)",
+    recorder: "Orchestrator",
+  },
+  {
+    field: "final_recommendation",
+    producer: "FinOps Decision Agent",
+    recorder: "Orchestrator",
+  },
+  { field: "explanation", producer: "Explanation service", recorder: "Orchestrator" },
+  { field: "audit_reference", producer: "Audit service", recorder: "Orchestrator" },
+  { field: "errors", producer: "Orchestrator", recorder: "Orchestrator" },
+  { field: "submitted_at", producer: "Context Builder", recorder: "Context Builder" },
+  { field: "completed_at", producer: "Orchestrator", recorder: "Orchestrator" },
 ];
 
 interface ContextCell {
@@ -231,7 +263,9 @@ function contextCell(field: string, workflow: WorkflowContext): ContextCell {
   }
 }
 
-function inputFacts(
+// Reconstructs contextual details from the final workflow context. These are
+// not a record of the exact input received by the agent at execution time.
+function reconstructedInputFacts(
   agentName: string,
   workflow: WorkflowContext,
   policy: FinOpsPolicy | null,
@@ -330,7 +364,12 @@ function inputFacts(
   }
 }
 
-type FlowState = "done" | "skipped" | "idle";
+type FlowState =
+  | "completed"
+  | "partially_completed"
+  | "failed"
+  | "not_executed"
+  | "idle";
 
 interface FlowStage {
   title: string;
@@ -339,10 +378,57 @@ interface FlowStage {
 }
 
 const FLOW_BADGE: Record<FlowState, { label: string; className: string }> = {
-  done: { label: "completed", className: "tag-ok" },
-  skipped: { label: "not executed", className: "severity-medium" },
-  idle: { label: "waiting", className: "neutral" },
+  completed: { label: "COMPLETED", className: "tag-ok" },
+  partially_completed: {
+    label: "PARTIALLY COMPLETED",
+    className: "severity-medium",
+  },
+  failed: { label: "FAILED", className: "trace-failed" },
+  not_executed: { label: "NOT EXECUTED", className: "trace-skipped" },
+  idle: { label: "IDLE", className: "neutral" },
 };
+
+function isValidTrace(trace: AgentTrace | null | undefined): trace is AgentTrace {
+  return (
+    typeof trace?.agent === "string" &&
+    trace.agent !== "" &&
+    typeof trace.status === "string"
+  );
+}
+
+function domainStageState(
+  workflow: WorkflowContext,
+  domainTraces: AgentTrace[],
+): FlowState {
+  const completed = domainTraces.filter(
+    (trace) => trace.status === "COMPLETED",
+  ).length;
+  const failed = domainTraces.filter(
+    (trace) => trace.status === "FAILED",
+  ).length;
+
+  // A failed intake with no completed domain agent is a total failure, even
+  // when the workflow status is INVALID_INPUT.
+  if (failed > 0 && completed === 0) {
+    return "failed";
+  }
+  if (
+    workflow.status === "INVALID_INPUT" ||
+    workflow.validation_result?.is_valid === false
+  ) {
+    return "not_executed";
+  }
+  if (completed === DOMAIN_AGENT_NAMES.length && failed === 0) {
+    return "completed";
+  }
+  if (completed > 0) {
+    return "partially_completed";
+  }
+  if (failed > 0) {
+    return "failed";
+  }
+  return "not_executed";
+}
 
 function buildFlow(
   workflow: WorkflowContext | null,
@@ -358,24 +444,25 @@ function buildFlow(
       },
       {
         title: "Context builder",
-        detail: "Creates one shared workflow context with a new workflow ID.",
+        detail:
+          "The Context Builder initializes one run-scoped shared workflow context with a new workflow ID.",
         state: "idle",
       },
       {
         title: "Run-scoped shared workflow context",
-        detail: `Holds the input, agent outputs, decision, explanation and audit reference for this run only (${CONTEXT_FIELDS.length} fields, not permanent memory).`,
+        detail: `Holds the input, agent outputs, decision, explanation and audit reference for this run only (${CONTEXT_FIELDS.length} fields, not permanent memory). The orchestrator records the agent outputs in it.`,
         state: "idle",
       },
       {
         title: "Domain agents",
         detail:
-          "Cost Intake → Variance → Ownership & Tagging → Budget & Change. They run in this order and share the same context.",
+          "Cost Intake → Variance → Ownership & Tagging → Budget & Change. The orchestrator runs them in this order, passes the required inputs and policy, and records their outputs in the context.",
         state: "idle",
       },
       {
         title: "Rules, scoring and evidence",
         detail:
-          "The FinOps Decision Agent evaluates every rule independently. No rule suppresses another.",
+          "The FinOps Decision Agent receives the WorkflowContext directly and evaluates every rule independently. No rule suppresses another.",
         state: "idle",
       },
       {
@@ -400,37 +487,69 @@ function buildFlow(
   }
 
   const decision = workflow.final_recommendation;
-  const domainTraces = asArray(workflow.agent_outputs).filter(
-    (trace) =>
-      typeof trace?.agent === "string" && trace.agent !== DECISION_AGENT_NAME,
+  const traces = asArray<AgentTrace | null | undefined>(workflow.agent_outputs);
+  const domainTraces = traces.filter(
+    (trace): trace is AgentTrace =>
+      isValidTrace(trace) && DOMAIN_AGENT_NAMES.includes(trace.agent),
   );
-  const domainAgentCount = AGENTS.length - 1;
-  const allDomainCompleted =
-    domainTraces.length === domainAgentCount &&
-    domainTraces.every((trace) => trace.status === "COMPLETED");
+  const decisionTrace = traces.find(
+    (trace) => trace?.agent === DECISION_AGENT_NAME,
+  );
+  const decisionFailed = decisionTrace?.status === "FAILED";
+
+  const completedDomain = domainTraces.filter(
+    (trace) => trace.status === "COMPLETED",
+  ).length;
+  const failedDomain = domainTraces.filter(
+    (trace) => trace.status === "FAILED",
+  ).length;
+  const domainState = domainStageState(workflow, domainTraces);
+  const recordedOrder = domainTraces
+    .map((trace) => `${trace.agent} (${trace.status})`)
+    .join(" → ");
+  const agentNames = domainTraces
+    .map((trace) => trace.agent)
+    .join(" → ");
+
+  let domainDetail: string;
+  switch (domainState) {
+    case "completed":
+      domainDetail = `${completedDomain} of ${DOMAIN_AGENT_NAMES.length} domain agents completed in order: ${agentNames}.`;
+      break;
+    case "partially_completed":
+      domainDetail = `${completedDomain} of ${DOMAIN_AGENT_NAMES.length} domain agents completed and ${failedDomain} failed. Run order: ${recordedOrder}. Workflow status: ${workflow.status || "unknown"}.`;
+      break;
+    case "failed":
+      domainDetail = `No domain agent completed; ${failedDomain} failed. Run order: ${recordedOrder}. Workflow status: ${workflow.status || "unknown"}.`;
+      break;
+    default:
+      domainDetail =
+        workflow.status === "INVALID_INPUT" ||
+        workflow.validation_result?.is_valid === false
+          ? "Input validation failed, so domain-agent analysis did not run. Workflow status: INVALID_INPUT."
+          : "No domain agent trace is recorded for this run.";
+  }
 
   const stages: FlowStage[] = [
     {
       title: "Business input",
       detail: `${workflow.scenario_id ?? "Submitted cost event"} · ${workflow.cost_event?.resource_name ?? "unknown resource"} (${workflow.cost_event?.resource_id ?? "no id"})`,
-      state: "done",
+      state: "completed",
     },
     {
       title: "Context builder",
-      detail: `Workflow ${workflow.workflow_id || "unknown workflow"} created for this run.`,
-      state: "done",
+      detail: `The Context Builder initialized workflow ${workflow.workflow_id || "unknown workflow"} for this run.`,
+      state: "completed",
     },
     {
       title: "Run-scoped shared workflow context",
-      detail: `${populatedContextFields} of ${CONTEXT_FIELDS.length} context fields populated.`,
-      state: "done",
+      detail: `${populatedContextFields} of ${CONTEXT_FIELDS.length} context fields populated. The orchestrator records the agent outputs, decision, explanation and audit reference in the context.`,
+      state: "completed",
     },
     {
       title: "Domain agents",
-      detail: allDomainCompleted
-        ? `${domainTraces.length} of ${domainAgentCount} domain agents executed in order: ${domainTraces.map((trace) => trace.agent ?? "unknown agent").join(" → ")}.`
-        : `${domainTraces.length} of ${domainAgentCount} domain agents executed (${domainTraces.map((trace) => trace.agent ?? "unknown agent").join(", ") || "none"}); workflow status ${workflow.status || "unknown"}.`,
-      state: allDomainCompleted ? "done" : "skipped",
+      detail: domainDetail,
+      state: domainState,
     },
   ];
 
@@ -439,34 +558,46 @@ function buildFlow(
   const evidence = asArray(decision?.evidence);
   const actions = asArray(decision?.actions);
 
-  if (decision && ruleEvaluations.length > 0) {
+  if (decisionFailed) {
+    stages.push({
+      title: "Rules, scoring and evidence",
+      detail: "The FinOps Decision Agent failed; rules were not evaluated.",
+      state: "failed",
+    });
+  } else if (decision && ruleEvaluations.length > 0) {
     stages.push({
       title: "Rules, scoring and evidence",
       detail: `${triggeredRules.length} rule(s) triggered · priority ${decision.priority ?? "—"} · score ${decision.score ?? "—"} · ${evidence.length} evidence item(s). Evaluated by the FinOps Decision Agent.`,
-      state: "done",
+      state: "completed",
     });
   } else if (decision) {
     stages.push({
       title: "Rules, scoring and evidence",
       detail: `Rules were not evaluated (${decision.decision_status ?? "unknown"}). No recommendation is produced from invalid or incomplete input.`,
-      state: "skipped",
+      state: "not_executed",
     });
   } else {
     stages.push({
       title: "Rules, scoring and evidence",
       detail: "Not run: the FinOps Decision Agent produced no output.",
-      state: "skipped",
+      state: "not_executed",
     });
   }
 
   stages.push({
     title: "Decision / recommendation",
-    detail: decision
-      ? actions.length > 0
-        ? `${decision.decision_status ?? "UNKNOWN"}: ${actions.join(", ")} from the FinOps Decision Agent.`
-        : `${decision.decision_status ?? "UNKNOWN"}: no action returned by the FinOps Decision Agent.`
-      : "No decision output was produced.",
-    state: decision ? "done" : "skipped",
+    detail: decisionFailed
+      ? "The FinOps Decision Agent failed and produced no decision output."
+      : decision
+        ? actions.length > 0
+          ? `${decision.decision_status ?? "UNKNOWN"}: ${actions.join(", ")} from the FinOps Decision Agent.`
+          : `${decision.decision_status ?? "UNKNOWN"}: no action returned by the FinOps Decision Agent.`
+        : "No decision output was produced.",
+    state: decisionFailed
+      ? "failed"
+      : decision && decision.decision_status === "RECOMMENDED"
+        ? "completed"
+        : "not_executed",
   });
 
   stages.push({
@@ -474,7 +605,7 @@ function buildFlow(
     detail:
       workflow.explanation?.headline ??
       "No explanation headline was recorded for this run.",
-    state: workflow.explanation ? "done" : "skipped",
+    state: workflow.explanation ? "completed" : "not_executed",
   });
 
   stages.push({
@@ -482,7 +613,7 @@ function buildFlow(
     detail: workflow.audit_reference
       ? `Audit record ${workflow.audit_reference} stores the input reference, agent sequence, outputs, rules and final actions.`
       : "No audit record was written for this run.",
-    state: workflow.audit_reference ? "done" : "skipped",
+    state: workflow.audit_reference ? "completed" : "not_executed",
   });
 
   return stages;
@@ -503,8 +634,11 @@ export function WorkflowConsole({ workflow, policy }: Props) {
   const populated = cells.filter((entry) => entry.cell.state === "set").length;
   const stages = buildFlow(workflow, populated);
   const traces = new Map(
-    asArray(workflow?.agent_outputs)
-      .filter((trace) => typeof trace?.agent === "string" && trace.agent !== "")
+    asArray<AgentTrace | null | undefined>(workflow?.agent_outputs)
+      .filter(
+        (trace): trace is AgentTrace =>
+          isValidTrace(trace) && trace.agent !== "",
+      )
       .map((trace) => [trace.agent, trace] as const),
   );
 
@@ -549,17 +683,22 @@ export function WorkflowConsole({ workflow, policy }: Props) {
 
       <h3>Run-scoped shared workflow context</h3>
       <p className="muted small">
-        One context object is created per run by the Context Builder. Every
-        agent reads from it and writes its structured output back into it. This
-        is run-scoped shared workflow context, not permanent memory: the MVP
-        keeps it in memory and it is lost when the API restarts.
+        The Context Builder initializes one run-scoped shared workflow context
+        for each run. The orchestrator passes the required inputs and the
+        active FinOps policy to each domain agent. Domain agents return
+        structured outputs, and the orchestrator records those outputs in the
+        context. The FinOps Decision Agent receives the WorkflowContext
+        directly and evaluates the available agent outputs. This is run-scoped
+        shared workflow context, not permanent memory: the MVP keeps it in
+        memory and it is lost when the API restarts.
       </p>
       <div className="table-scroll">
         <table className="data-table context-table">
           <thead>
             <tr>
               <th>Context field</th>
-              <th>Written by</th>
+              <th>Produced by</th>
+              <th>Recorded by</th>
               <th>Value in this run</th>
             </tr>
           </thead>
@@ -572,7 +711,8 @@ export function WorkflowConsole({ workflow, policy }: Props) {
                 <td>
                   <code>{entry.field}</code>
                 </td>
-                <td className="small">{entry.writer}</td>
+                <td className="small">{entry.producer}</td>
+                <td className="small">{entry.recorder}</td>
                 <td className="small">{entry.cell.value}</td>
               </tr>
             ))}
@@ -582,9 +722,11 @@ export function WorkflowConsole({ workflow, policy }: Props) {
 
       <h3>Agent execution order and structured outputs</h3>
       <p className="muted small">
-        Agents run one after another. Each agent has one responsibility, reads
-        the shared context (and the active FinOps policy), and returns a
-        structured output.
+        Agents run one after another in the order shown. The orchestrator
+        passes the required inputs and the active FinOps policy to each domain
+        agent. Each domain agent returns a structured output, and the
+        orchestrator records it in the run-scoped shared workflow context. The
+        FinOps Decision Agent receives the WorkflowContext directly.
       </p>
       <ol className="agent-timeline">
         {AGENTS.map((agent) => {
@@ -594,7 +736,9 @@ export function WorkflowConsole({ workflow, policy }: Props) {
               ? trace.status
               : "UNKNOWN";
           const facts =
-            workflow && trace ? inputFacts(agent.name, workflow, policy) : [];
+            workflow && trace
+              ? reconstructedInputFacts(agent.name, workflow, policy)
+              : [];
           return (
             <li key={agent.name} className="agent-step">
               <div className="agent-head">
@@ -616,10 +760,8 @@ export function WorkflowConsole({ workflow, policy }: Props) {
                 ) : null}
               </div>
               <p className="small agent-responsibility">{agent.responsibility}</p>
-              <p className="small muted agent-io">
-                Reads from context: {agent.reads.join(", ")} · Writes to
-                context: {agent.writes.join(", ")}
-              </p>
+              <p className="small muted agent-io">Input: {agent.inputs}</p>
+              <p className="small muted agent-io">Output: {agent.output}</p>
               {trace ? (
                 <>
                   <p className="small muted agent-summary">
@@ -627,12 +769,19 @@ export function WorkflowConsole({ workflow, policy }: Props) {
                   </p>
                   {facts.length > 0 ? (
                     <>
-                      <span className="field-label">Input used</span>
+                      <span className="field-label">
+                        Relevant input reconstructed from workflow context
+                      </span>
                       <ul className="fact-list">
                         {facts.map((fact) => (
                           <li key={fact}>{fact}</li>
                         ))}
                       </ul>
+                      <p className="small muted">
+                        Contextual details reconstructed from the workflow state
+                        after the run. They are not a record of the exact input
+                        received at execution time.
+                      </p>
                     </>
                   ) : null}
                   {trace.output ? (
