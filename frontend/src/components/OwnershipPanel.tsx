@@ -39,31 +39,33 @@ export function OwnershipPanel({ event, ownership, policy }: Props) {
         </div>
       </div>
 
-      <table className="data-table">
-        <thead>
-          <tr>
-            <th>Required tag</th>
-            <th>Value</th>
-            <th>Status</th>
-          </tr>
-        </thead>
-        <tbody>
-          {requiredTags.map((tag) => {
-            const value = event.tags[tag];
-            return (
-              <tr key={tag}>
-                <td>{tag}</td>
-                <td>{value ?? "—"}</td>
-                <td>
-                  <span className={value ? "badge tag-ok" : "badge tag-missing"}>
-                    {value ? "present" : "missing"}
-                  </span>
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+      <div className="table-scroll">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Required tag</th>
+              <th>Value</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {requiredTags.map((tag) => {
+              const value = event.tags[tag];
+              return (
+                <tr key={tag}>
+                  <td>{tag}</td>
+                  <td>{value ?? "—"}</td>
+                  <td>
+                    <span className={value ? "badge tag-ok" : "badge tag-missing"}>
+                      {value ? "present" : "missing"}
+                    </span>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
 
       {ownership && !ownership.is_compliant ? (
         <p className="note warning">

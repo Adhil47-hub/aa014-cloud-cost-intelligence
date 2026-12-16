@@ -8,6 +8,11 @@ __pycache__/
 node_modules/
 dist/
 
-# Local
+# Local environment files and databases
 .env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
 .DS_Store

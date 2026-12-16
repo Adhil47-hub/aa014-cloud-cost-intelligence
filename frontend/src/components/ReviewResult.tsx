@@ -1,4 +1,4 @@
-import type { WorkflowContext } from "../types";
+import type { Severity, WorkflowContext } from "../types";
 import {
   ActionChip,
   SeverityBadge,
@@ -9,9 +9,13 @@ import {
 interface Props {
   workflow: WorkflowContext;
   onSelectAudit: (auditId: string) => void;
+  children?: React.ReactNode;
 }
 
-export function ReviewResult({ workflow, onSelectAudit }: Props) {
+// Base score by variance severity (backend PRIORITY_SCORE_BASE), plus 10 per extra action.
+const SCORE_BASE: Record<Severity, number> = { LOW: 15, MEDIUM: 45, HIGH: 75 };
+
+export function ReviewResult({ workflow, onSelectAudit, children }: Props) {
   const decision = workflow.final_recommendation;
   const explanation = workflow.explanation;
   const currency = workflow.cost_event.currency;
@@ -36,6 +40,19 @@ export function ReviewResult({ workflow, onSelectAudit }: Props) {
             </div>
           ) : null}
         </div>
+
+        {decision &&
+        decision.decision_status === "RECOMMENDED" &&
+        workflow.variance_metrics ? (
+          <p className="muted small score-hint">
+            Priority is HIGH when BUDGET_ESCALATION or INVESTIGATE_SPIKE is
+            present, MEDIUM when TAGGING_FIX or OWNER_REVIEW is present, and LOW
+            otherwise. Score {decision.score} = base{" "}
+            {SCORE_BASE[workflow.variance_metrics.severity]} for{" "}
+            {workflow.variance_metrics.severity} variance size + 10 per extra
+            action beyond the first, capped at 100.
+          </p>
+        ) : null}
 
         {decision === null ? (
           <p className="note warning">No decision output was produced.</p>
@@ -80,31 +97,33 @@ export function ReviewResult({ workflow, onSelectAudit }: Props) {
             </ul>
 
             <h3>All evaluated rules (no rule suppresses another)</h3>
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Rule</th>
-                  <th>Action</th>
-                  <th>Result</th>
-                </tr>
-              </thead>
-              <tbody>
-                {decision.rule_evaluations.map((rule) => (
-                  <tr key={rule.rule_id}>
-                    <td>
-                      <code>{rule.rule_id}</code>
-                      <div className="muted small">{rule.description}</div>
-                    </td>
-                    <td>{rule.action}</td>
-                    <td>
-                      <span className={rule.triggered ? "badge tag-missing" : "badge neutral"}>
-                        {rule.triggered ? "triggered" : "not triggered"}
-                      </span>
-                    </td>
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Rule</th>
+                    <th>Action</th>
+                    <th>Result</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {decision.rule_evaluations.map((rule) => (
+                    <tr key={rule.rule_id}>
+                      <td>
+                        <code>{rule.rule_id}</code>
+                        <div className="muted small">{rule.description}</div>
+                      </td>
+                      <td>{rule.action}</td>
+                      <td>
+                        <span className={rule.triggered ? "badge tag-missing" : "badge neutral"}>
+                          {rule.triggered ? "triggered" : "not triggered"}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </>
         )}
       </section>
@@ -120,35 +139,37 @@ export function ReviewResult({ workflow, onSelectAudit }: Props) {
           </ul>
 
           <h3>Supporting evidence</h3>
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Agent</th>
-                <th>Metric</th>
-                <th>Value</th>
-                <th>Detail</th>
-              </tr>
-            </thead>
-            <tbody>
-              {explanation.evidence.map((item) => (
-                <tr key={`${item.source_agent}-${item.metric}`}>
-                  <td>{item.source_agent}</td>
-                  <td>{item.metric}</td>
-                  <td>
-                    <strong>{item.value}</strong>
-                  </td>
-                  <td className="muted small">{item.detail}</td>
-                </tr>
-              ))}
-              {explanation.evidence.length === 0 ? (
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead>
                 <tr>
-                  <td colSpan={4} className="muted small">
-                    No evidence was produced for this workflow.
-                  </td>
+                  <th>Agent</th>
+                  <th>Metric</th>
+                  <th>Value</th>
+                  <th>Detail</th>
                 </tr>
-              ) : null}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {explanation.evidence.map((item) => (
+                  <tr key={`${item.source_agent}-${item.metric}`}>
+                    <td>{item.source_agent}</td>
+                    <td>{item.metric}</td>
+                    <td>
+                      <strong>{item.value}</strong>
+                    </td>
+                    <td className="muted small">{item.detail}</td>
+                  </tr>
+                ))}
+                {explanation.evidence.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="muted small">
+                      No evidence was produced for this workflow.
+                    </td>
+                  </tr>
+                ) : null}
+              </tbody>
+            </table>
+          </div>
 
           {explanation.limitations.length > 0 ? (
             <>
@@ -170,24 +191,7 @@ export function ReviewResult({ workflow, onSelectAudit }: Props) {
         </section>
       ) : null}
 
-      <section className="card">
-        <h2>Agent execution trace</h2>
-        <ol className="trace">
-          {workflow.agent_outputs.map((trace) => (
-            <li key={`${trace.step}-${trace.agent}`} className="trace-item">
-              <div className="trace-head">
-                <span className="trace-step">{trace.step}</span>
-                <strong>{trace.agent}</strong>
-                <span className={`badge trace-${trace.status.toLowerCase()}`}>
-                  {trace.status}
-                </span>
-                <span className="muted small">{trace.duration_ms.toFixed(2)} ms</span>
-              </div>
-              <p className="small">{trace.summary}</p>
-            </li>
-          ))}
-        </ol>
-      </section>
+      {children}
 
       <section className="card">
         <h2>Audit</h2>

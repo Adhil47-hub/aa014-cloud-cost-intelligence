@@ -76,39 +76,41 @@ export function AnomalyDetail({ anomaly, variance, onRunReview, busy }: Props) {
       />
 
       <h3>Variance table</h3>
-      <table className="data-table">
-        <thead>
-          <tr>
-            <th>Month</th>
-            <th>Spend</th>
-            <th>Change from previous month</th>
-          </tr>
-        </thead>
-        <tbody>
-          {anomaly.history.map((month, index) => {
-            const previous = anomaly.history[index - 1];
-            const change = previous
-              ? ((month.cost - previous.cost) / previous.cost) * 100
-              : null;
-            return (
-              <tr key={month.month}>
-                <td>{month.month}</td>
-                <td>{formatMoney(month.cost, event.currency)}</td>
-                <td>{change === null ? "—" : formatSignedPercent(change)}</td>
-              </tr>
-            );
-          })}
-          <tr className="highlight-row">
-            <td>{event.cost_period_start.slice(0, 7)} (current)</td>
-            <td>{formatMoney(event.current_cost, event.currency)}</td>
-            <td>
-              <span className={absolute >= 0 ? "variance up" : "variance down"}>
-                {formatSignedPercent(percentage)} vs baseline
-              </span>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div className="table-scroll">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Month</th>
+              <th>Spend</th>
+              <th>Change from previous month</th>
+            </tr>
+          </thead>
+          <tbody>
+            {anomaly.history.map((month, index) => {
+              const previous = anomaly.history[index - 1];
+              const change = previous
+                ? ((month.cost - previous.cost) / previous.cost) * 100
+                : null;
+              return (
+                <tr key={month.month}>
+                  <td>{month.month}</td>
+                  <td>{formatMoney(month.cost, event.currency)}</td>
+                  <td>{change === null ? "—" : formatSignedPercent(change)}</td>
+                </tr>
+              );
+            })}
+            <tr className="highlight-row">
+              <td>{event.cost_period_start.slice(0, 7)} (current)</td>
+              <td>{formatMoney(event.current_cost, event.currency)}</td>
+              <td>
+                <span className={absolute >= 0 ? "variance up" : "variance down"}>
+                  {formatSignedPercent(percentage)} vs baseline
+                </span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </section>
   );
 }

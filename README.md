@@ -155,6 +155,40 @@ billing or financial authority.
 | E `E_NO_ACTION` | +2.67%, complete metadata, within budget | `NO_ACTION` |
 | F `F_MODERATE_UNEXPLAINED` | +37.5%, no recorded change | `OWNER_REVIEW` |
 
+## Workflow console (Phase 1.2)
+
+The working application explains its own workflow. The **Workflow console**
+card is visible before a run and is filled with real run data after a run:
+
+- **Execution flow**: business input, context builder, run-scoped shared
+  workflow context, the domain agents, rules/scoring/evidence, decision,
+  explanation and audit, with the state of each stage for the current run.
+- **Run-scoped shared workflow context**: every context field, the component
+  that writes it, and its value in this run. The context is created per run
+  and is not permanent memory; the MVP keeps it in memory.
+- **Agent execution order and structured outputs**: each agent's
+  responsibility, the context keys it reads and writes, the input facts it
+  used, its output summary and its structured JSON output. Agents that did not
+  run (for example after invalid input) are marked as not executed.
+
+The existing cards show the recommendation (actions, priority, score, triggered
+rules and all evaluated rules), the explanation with evidence and limitations,
+and the audit reference.
+
+Where to find each answer in the application:
+
+| Reviewer question | Where to look |
+|---|---|
+| What starts this workflow? | Workflow console → Execution flow → Business input; the sample scenarios and the cost event form |
+| Which agents execute? | Workflow console → Agent execution order (status per agent) |
+| What is each agent responsible for? | Workflow console → Agent execution order → responsibility line |
+| What does each agent contribute? | Workflow console → Agent execution order → output summary and structured output (JSON); context table column “Written by” |
+| What is stored in the current workflow context? | Workflow console → Run-scoped shared workflow context |
+| Which rules or scores influence the decision? | FinOps recommendation → Triggered rules, all evaluated rules, priority and score |
+| Where is the final recommendation made? | FinOps recommendation (produced by the FinOps Decision Agent) |
+| What evidence explains the result? | Explanation → narrative, supporting evidence, limitations |
+| How can the run be audited? | Audit card, the Audit stage in the execution flow, and the audit trail table |
+
 ## Project structure
 
 ```text
@@ -181,7 +215,8 @@ frontend/
     api.ts                     typed API client
     types.ts                   shared types
     components/                anomaly list, detail, trend, ownership, budget,
-                               review result, event form, audit trail
+                               review result, workflow console, event form,
+                               audit trail
   vite.config.ts               dev proxy to the backend
 ```
 

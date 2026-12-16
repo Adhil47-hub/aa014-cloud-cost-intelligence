@@ -8,6 +8,7 @@ import { BudgetPanel } from "./components/BudgetPanel";
 import { EventForm } from "./components/EventForm";
 import { OwnershipPanel } from "./components/OwnershipPanel";
 import { ReviewResult } from "./components/ReviewResult";
+import { WorkflowConsole } from "./components/WorkflowConsole";
 import type {
   AnomalyRecord,
   AuditRecord,
@@ -211,16 +212,11 @@ export default function App() {
           ) : null}
 
           {workflow ? (
-            <ReviewResult workflow={workflow} onSelectAudit={setSelectedAuditId} />
+            <ReviewResult workflow={workflow} onSelectAudit={setSelectedAuditId}>
+              <WorkflowConsole workflow={workflow} policy={policy} />
+            </ReviewResult>
           ) : (
-            <section className="card hint">
-              <h2>Review not started</h2>
-              <p className="muted small">
-                Press “Run anomaly review” to execute the five agents. The result
-                shows every triggered rule, all applicable recommendations, the
-                explanation and the audit reference.
-              </p>
-            </section>
+            <WorkflowConsole workflow={null} policy={policy} />
           )}
 
           <EventForm busy={busy} onSubmit={submitCustomEvent} />

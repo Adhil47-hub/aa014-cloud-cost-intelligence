@@ -431,6 +431,11 @@ button.primary:hover:not(:disabled) {
 }
 
 /* Tables */
+.table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+
 .data-table {
   width: 100%;
   border-collapse: collapse;
@@ -544,29 +549,7 @@ tr.highlight-row {
   margin: 0;
 }
 
-/* Trace */
-.trace {
-  list-style: none;
-  margin: 10px 0 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.trace-item {
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 10px 12px;
-}
-
-.trace-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
+/* Trace step badge (used in the workflow console) */
 .trace-step {
   width: 20px;
   height: 20px;
@@ -579,9 +562,6 @@ tr.highlight-row {
   justify-content: center;
 }
 
-.trace-item p {
-  margin: 6px 0 0;
-}
 
 /* Definition list and progress */
 .definition-list {
@@ -674,8 +654,140 @@ tr.highlight-row {
   grid-column: 1 / -1;
 }
 
-.hint h2 {
+/* Workflow console */
+.score-hint {
+  margin: 8px 0 0;
+}
+
+.flow {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.flow-step {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+
+.flow-marker {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--chip-bg);
+  color: var(--primary-dark);
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  margin-top: 1px;
+}
+
+.flow-step.done .flow-marker {
+  background: var(--ok);
+  color: #fff;
+}
+
+.flow-step.skipped .flow-marker {
+  background: var(--warn);
+  color: #fff;
+}
+
+.flow-body {
+  min-width: 0;
+}
+
+.flow-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.flow-detail {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.context-table tr.context-empty td {
   color: var(--muted);
+}
+
+.context-table td code {
+  white-space: nowrap;
+}
+
+.agent-timeline {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agent-step {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 12px;
+}
+
+.agent-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.agent-responsibility {
+  margin: 8px 0 0;
+}
+
+.agent-io {
+  margin: 4px 0 0;
+}
+
+.agent-summary {
+  margin: 4px 0 8px;
+}
+
+.fact-list {
+  margin: 4px 0 8px;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+
+.agent-output {
+  margin-top: 4px;
+}
+
+.agent-output summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--primary);
+}
+
+.json-output {
+  margin: 6px 0 0;
+  padding: 10px;
+  background: #fafbfe;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow: auto;
+  max-height: 320px;
+  white-space: pre;
 }
 
 @media (max-width: 1100px) {
@@ -685,5 +797,25 @@ tr.highlight-row {
 
   .two-column {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .app {
+    padding: 12px 10px 40px;
+  }
+
+  .card {
+    padding: 12px;
+  }
+
+  .data-table th,
+  .data-table td {
+    padding: 6px;
+  }
+
+  .context-table td code {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 }
