@@ -1,6 +1,9 @@
 # AA014 - Cloud Cost Anomaly Review Intelligence
 
-Deterministic Agentic AI MVP for Cloud FinOps (RealRails Batch 2, Phase 1.1).
+Deterministic Agentic AI MVP for Cloud FinOps (RealRails Batch 2).
+The project has progressed through three phases: Phase 1.1 (deterministic MVP),
+Phase 1.2 (workflow console) and Phase 1.3 (Docker packaging and local
+validation).
 
 A cost snapshot enters the system, five domain agents produce structured
 findings, a deterministic decision engine evaluates every business rule, and
@@ -152,6 +155,18 @@ URL is needed. Browser requests to the API are same-origin, so no CORS change
 is needed. The backend CORS list stays unchanged for local non-Docker
 `npm run dev` use. The containers keep the existing API contracts.
 
+Docker Compose creates a default bridge network for the project. Inside this
+network the frontend reaches the backend by its service name (`backend`, port
+`8000`). The containers do not publish ports to other hosts: Compose maps
+`8000` and `5173` to `127.0.0.1` only. The frontend service waits for the
+backend health check (`depends_on: condition: service_healthy`), and both
+services use `restart: unless-stopped`.
+
+Each image defines a Docker health check:
+
+- Backend: `GET http://127.0.0.1:8000/health` every 10 seconds.
+- Frontend: `GET http://127.0.0.1/` on port 80 every 10 seconds.
+
 ### Stop
 
 ```bash
@@ -173,11 +188,17 @@ backend with these defaults:
 | `AA014_MAX_PERIOD_DAYS` | `31` |
 | `AA014_REQUIRED_TAGS` | `environment,team,cost_center` |
 
-Override them in the shell (Git Bash) before `docker compose up -d`, or put
-them in a local `.env` file next to `docker-compose.yml` (ignored by Git):
+Override them in the shell before `docker compose up -d`, or put them in a
+local `.env` file next to `docker-compose.yml` (ignored by Git):
 
 ```bash
+# Git Bash
 AA014_HIGH_VARIANCE_PERCENT=60 docker compose up -d
+```
+
+```powershell
+# PowerShell
+$env:AA014_HIGH_VARIANCE_PERCENT = "60"; docker compose up -d
 ```
 
 The active policy is visible at `GET /api/policy`.
@@ -202,6 +223,40 @@ backend process restarts, for example after `docker compose restart backend`,
 | Container exits immediately | Read `docker compose logs <service>` for the error. |
 | Health check fails | Check `/health` on port `8000` and the frontend root on port `5173`; increase the start period only if the host is slow. |
 | Code or dependency changes not visible | Rebuild: `docker compose up -d --build`. |
+
+## Phase 1.3 validation
+
+Validation was done on this Docker Compose stack. The table separates automated
+tests, Docker checks and browser-based validation.
+
+| Check | Type | Result |
+|---|---|---|
+| Backend tests (`cd backend && ./.venv/Scripts/python.exe -m pytest`) | Automated tests | 96 passed |
+| Frontend tests (`cd frontend && npm test`) | Automated tests | 7 passed |
+| Frontend production build (`cd frontend && npm run build`) | Build | Successful |
+| `docker compose build` | Image build | Backend and frontend images built |
+| `docker compose ps` | Container status | Both containers running and healthy |
+| `GET http://127.0.0.1:8000/health` | Docker health endpoint | HTTP 200, body `{"status":"healthy","service":"aa014","version":"1.2.0"}` |
+| `GET http://127.0.0.1:5173/health` | Health endpoint through the nginx proxy | HTTP 200, same body |
+| Scenarios A, B, C, D (`POST /api/scenarios/{scenario_id}/run` through `http://127.0.0.1:5173`) | Scenario validation | Results match the expected recommendations in "Sample scenarios" |
+| Scenarios B and D in the browser | Browser-based workflow validation | Recommendation, explanation, evidence, agent trace and audit reference shown; API requests returned 200 or 201 |
+| `docker compose restart` | Restart validation | Both containers healthy again; `GET /api/policy` and `GET /health` through the proxy returned 200 |
+
+The scenario validation confirmed these details for each of the four scenarios:
+
+- The expected actions, priority band and score.
+- The expected rule evaluations from `R01` to `R06`.
+- Five completed agent traces in the defined execution order.
+- Nine evidence items.
+- An audit reference and a matching audit record.
+
+The browser validation used Chromium. The page showed "API connected", and the
+browser console and network log showed no errors.
+
+Not covered by this validation: custom cost event form submission through the
+browser, other browsers, concurrent requests, and overriding the policy
+environment variables. The `POST /api/workflows` endpoint is covered by the
+backend test suite.
 
 ## API endpoints
 
@@ -461,4 +516,4 @@ decisions are documented in code:
 - The MVP does not model currency conversion, credits, discounts or commitment
   accounting.
 - Future phases (LangGraph routing, controlled LLM summaries) are out of scope
-  for Phase 1.1.
+  for Phase 1.1 to Phase 1.3.

@@ -128,210 +128,6 @@ README.md
 <files>
 This section contains the contents of the repository's files.
 
-<file path="backend/.dockerignore">
-# Version control and local tooling
-.git
-.gitignore
-.vscode
-.idea
-.DS_Store
-Thumbs.db
-
-# Python virtual environments and caches
-.venv
-venv
-__pycache__
-*.py[cod]
-*.pyo
-.pytest_cache
-
-# Local environment files and logs (never bake secrets into the image)
-.env
-.env.*
-*.log
-
-# Test files and stray Node artifacts are not needed to run the API
-tests
-pytest.ini
-node_modules
-package-lock.json
-
-# Repomix snapshot is documentation, not runtime code
-repomix-output.xml
-</file>
-
-<file path="backend/Dockerfile">
-# AA014 backend - FastAPI + deterministic five-agent workflow.
-# The application uses only in-memory stores and seeded Python data, so the
-# image needs no database, volume or local data directory.
-FROM python:3.12-slim
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
-
-WORKDIR /app
-
-# Install dependencies first so Docker can reuse this layer.
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
-
-# Copy the application code (see .dockerignore for exclusions).
-COPY app ./app
-
-EXPOSE 8000
-
-# Existing health endpoint: GET /health -> {"status": "healthy", ...}
-HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=5 \
-    CMD python -c "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"
-
-# Bind to 0.0.0.0 inside the container so the frontend service can reach it.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
-</file>
-
-<file path="frontend/.dockerignore">
-# Version control and local tooling
-.git
-.gitignore
-.vscode
-.idea
-.DS_Store
-Thumbs.db
-
-# Dependencies and old build output (recreated inside the image)
-node_modules
-dist
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-
-# Local environment files and logs (never bake secrets into the image)
-.env
-.env.*
-*.log
-
-# Frontend tests are not needed for the production build
-tests
-
-# Repomix snapshot is documentation, not build input
-repomix-output.xml
-</file>
-
-<file path="frontend/Dockerfile">
-# AA014 frontend - multi-stage build.
-# Stage 1: build the React/Vite production bundle.
-# Stage 2: serve the static files with nginx and proxy /api and /health to the
-#          backend service. The browser only talks to this nginx origin, which
-#          matches the existing relative "/api" base URL and avoids CORS.
-
-FROM node:22-alpine AS build
-
-WORKDIR /app
-
-# Install exact dependencies from the lockfile first.
-COPY package.json package-lock.json ./
-RUN npm ci
-
-# Copy the frontend source and build the production bundle.
-COPY . .
-RUN npm run build
-
-FROM nginx:1.27-alpine AS runtime
-
-# nginx config: static SPA fallback + reverse proxy to the backend service.
-COPY nginx.conf /etc/nginx/conf.d/default.conf
-COPY --from=build /app/dist /usr/share/nginx/html
-
-EXPOSE 80
-
-HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=5 \
-    CMD wget -q --spider http://127.0.0.1/ || exit 1
-
-CMD ["nginx", "-g", "daemon off;"]
-</file>
-
-<file path="frontend/nginx.conf">
-# AA014 frontend proxy.
-# The browser loads the React app from this nginx server and calls /api and
-# /health on the same origin. nginx forwards those requests to the Docker
-# Compose service named "backend" on port 8000.
-
-server {
-    listen 80;
-    server_name _;
-
-    root /usr/share/nginx/html;
-    index index.html;
-
-    # Docker's embedded DNS. Resolving "backend" at request time keeps the
-    # proxy working if the backend container is restarted with a new address.
-    resolver 127.0.0.11 valid=10s ipv6=off;
-    set $backend http://backend:8000;
-
-    location /api/ {
-        proxy_pass $backend;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-
-    location = /health {
-        proxy_pass $backend;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-
-    # Static files and fallback to index.html for the single-page app.
-    location / {
-        try_files $uri $uri/ /index.html;
-    }
-}
-</file>
-
-<file path="docker-compose.yml">
-# AA014 - Cloud Cost Anomaly Review Intelligence (local Docker Compose)
-#
-# Services:
-#   backend  - FastAPI + deterministic five-agent workflow (in-memory stores)
-#   frontend - nginx serving the React production build and proxying /api and
-#              /health to the backend service
-#
-# URLs on the host:
-#   Frontend: http://127.0.0.1:5173
-#   Backend:  http://127.0.0.1:8000
-#   Health:   http://127.0.0.1:8000/health (also http://127.0.0.1:5173/health)
-
-services:
-  backend:
-    build:
-      context: ./backend
-    ports:
-      - "127.0.0.1:8000:8000"
-    environment:
-      # Deterministic FinOps policy (defaults match app/config.py).
-      AA014_MEDIUM_VARIANCE_PERCENT: ${AA014_MEDIUM_VARIANCE_PERCENT:-20}
-      AA014_HIGH_VARIANCE_PERCENT: ${AA014_HIGH_VARIANCE_PERCENT:-50}
-      AA014_MAX_PERIOD_DAYS: ${AA014_MAX_PERIOD_DAYS:-31}
-      AA014_REQUIRED_TAGS: ${AA014_REQUIRED_TAGS:-environment,team,cost_center}
-    restart: unless-stopped
-
-  frontend:
-    build:
-      context: ./frontend
-    ports:
-      - "127.0.0.1:5173:80"
-    depends_on:
-      backend:
-        condition: service_healthy
-    restart: unless-stopped
-</file>
-
 <file path="backend/app/agents/__init__.py">
 
 </file>
@@ -2495,6 +2291,38 @@ def test_summary_view(policy):
     assert summary.audit_reference == context.audit_reference
 </file>
 
+<file path="backend/.dockerignore">
+# Version control and local tooling
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# Python virtual environments and caches
+.venv
+venv
+__pycache__
+*.py[cod]
+*.pyo
+.pytest_cache
+
+# Local environment files and logs (never bake secrets into the image)
+.env
+.env.*
+*.log
+
+# Test files and stray Node artifacts are not needed to run the API
+tests
+pytest.ini
+node_modules
+package-lock.json
+
+# Repomix snapshot is documentation, not runtime code
+repomix-output.xml
+</file>
+
 <file path="backend/.gitignore">
 # Python
 __pycache__/
@@ -2520,6 +2348,36 @@ Thumbs.db
 
 # Logs
 *.log
+</file>
+
+<file path="backend/Dockerfile">
+# AA014 backend - FastAPI + deterministic five-agent workflow.
+# The application uses only in-memory stores and seeded Python data, so the
+# image needs no database, volume or local data directory.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /app
+
+# Install dependencies first so Docker can reuse this layer.
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy the application code (see .dockerignore for exclusions).
+COPY app ./app
+
+EXPOSE 8000
+
+# Existing health endpoint: GET /health -> {"status": "healthy", ...}
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=5 \
+    CMD python -c "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"
+
+# Bind to 0.0.0.0 inside the container so the frontend service can reach it.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 </file>
 
 <file path="backend/pytest.ini">
@@ -3573,6 +3431,67 @@ test("console labels reconstructed input accurately and separates producers from
 });
 </file>
 
+<file path="frontend/.dockerignore">
+# Version control and local tooling
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# Dependencies and old build output (recreated inside the image)
+node_modules
+dist
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Local environment files and logs (never bake secrets into the image)
+.env
+.env.*
+*.log
+
+# Frontend tests are not needed for the production build
+tests
+
+# Repomix snapshot is documentation, not build input
+repomix-output.xml
+</file>
+
+<file path="frontend/Dockerfile">
+# AA014 frontend - multi-stage build.
+# Stage 1: build the React/Vite production bundle.
+# Stage 2: serve the static files with nginx and proxy /api and /health to the
+#          backend service. The browser only talks to this nginx origin, which
+#          matches the existing relative "/api" base URL and avoids CORS.
+
+FROM node:22-alpine AS build
+
+WORKDIR /app
+
+# Install exact dependencies from the lockfile first.
+COPY package.json package-lock.json ./
+RUN npm ci
+
+# Copy the frontend source and build the production bundle.
+COPY . .
+RUN npm run build
+
+FROM nginx:1.27-alpine AS runtime
+
+# nginx config: static SPA fallback + reverse proxy to the backend service.
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+
+EXPOSE 80
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=5 \
+    CMD wget -q --spider http://127.0.0.1/ || exit 1
+
+CMD ["nginx", "-g", "daemon off;"]
+</file>
+
 <file path="frontend/index.html">
 <!doctype html>
 <html lang="en">
@@ -3586,6 +3505,49 @@ test("console labels reconstructed input accurately and separates producers from
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
+</file>
+
+<file path="frontend/nginx.conf">
+# AA014 frontend proxy.
+# The browser loads the React app from this nginx server and calls /api and
+# /health on the same origin. nginx forwards those requests to the Docker
+# Compose service named "backend" on port 8000.
+
+server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Docker's embedded DNS. Resolving "backend" at request time keeps the
+    # proxy working if the backend container is restarted with a new address.
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $backend http://backend:8000;
+
+    location /api/ {
+        proxy_pass $backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location = /health {
+        proxy_pass $backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Static files and fallback to index.html for the single-page app.
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
 </file>
 
 <file path="frontend/tsconfig.json">
@@ -3608,6 +3570,44 @@ test("console labels reconstructed input accurately and separates producers from
   },
   "include": ["src", "vite.config.ts"]
 }
+</file>
+
+<file path="docker-compose.yml">
+# AA014 - Cloud Cost Anomaly Review Intelligence (local Docker Compose)
+#
+# Services:
+#   backend  - FastAPI + deterministic five-agent workflow (in-memory stores)
+#   frontend - nginx serving the React production build and proxying /api and
+#              /health to the backend service
+#
+# URLs on the host:
+#   Frontend: http://127.0.0.1:5173
+#   Backend:  http://127.0.0.1:8000
+#   Health:   http://127.0.0.1:8000/health (also http://127.0.0.1:5173/health)
+
+services:
+  backend:
+    build:
+      context: ./backend
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      # Deterministic FinOps policy (defaults match app/config.py).
+      AA014_MEDIUM_VARIANCE_PERCENT: ${AA014_MEDIUM_VARIANCE_PERCENT:-20}
+      AA014_HIGH_VARIANCE_PERCENT: ${AA014_HIGH_VARIANCE_PERCENT:-50}
+      AA014_MAX_PERIOD_DAYS: ${AA014_MAX_PERIOD_DAYS:-31}
+      AA014_REQUIRED_TAGS: ${AA014_REQUIRED_TAGS:-environment,team,cost_center}
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "127.0.0.1:5173:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
 </file>
 
 <file path="backend/app/agents/budget_change_agent.py">
@@ -7647,7 +7647,10 @@ tr.highlight-row {
 <file path="README.md">
 # AA014 - Cloud Cost Anomaly Review Intelligence
 
-Deterministic Agentic AI MVP for Cloud FinOps (RealRails Batch 2, Phase 1.1).
+Deterministic Agentic AI MVP for Cloud FinOps (RealRails Batch 2).
+The project has progressed through three phases: Phase 1.1 (deterministic MVP),
+Phase 1.2 (workflow console) and Phase 1.3 (Docker packaging and local
+validation).
 
 A cost snapshot enters the system, five domain agents produce structured
 findings, a deterministic decision engine evaluates every business rule, and
@@ -7799,6 +7802,18 @@ URL is needed. Browser requests to the API are same-origin, so no CORS change
 is needed. The backend CORS list stays unchanged for local non-Docker
 `npm run dev` use. The containers keep the existing API contracts.
 
+Docker Compose creates a default bridge network for the project. Inside this
+network the frontend reaches the backend by its service name (`backend`, port
+`8000`). The containers do not publish ports to other hosts: Compose maps
+`8000` and `5173` to `127.0.0.1` only. The frontend service waits for the
+backend health check (`depends_on: condition: service_healthy`), and both
+services use `restart: unless-stopped`.
+
+Each image defines a Docker health check:
+
+- Backend: `GET http://127.0.0.1:8000/health` every 10 seconds.
+- Frontend: `GET http://127.0.0.1/` on port 80 every 10 seconds.
+
 ### Stop
 
 ```bash
@@ -7820,11 +7835,17 @@ backend with these defaults:
 | `AA014_MAX_PERIOD_DAYS` | `31` |
 | `AA014_REQUIRED_TAGS` | `environment,team,cost_center` |
 
-Override them in the shell (Git Bash) before `docker compose up -d`, or put
-them in a local `.env` file next to `docker-compose.yml` (ignored by Git):
+Override them in the shell before `docker compose up -d`, or put them in a
+local `.env` file next to `docker-compose.yml` (ignored by Git):
 
 ```bash
+# Git Bash
 AA014_HIGH_VARIANCE_PERCENT=60 docker compose up -d
+```
+
+```powershell
+# PowerShell
+$env:AA014_HIGH_VARIANCE_PERCENT = "60"; docker compose up -d
 ```
 
 The active policy is visible at `GET /api/policy`.
@@ -7849,6 +7870,40 @@ backend process restarts, for example after `docker compose restart backend`,
 | Container exits immediately | Read `docker compose logs <service>` for the error. |
 | Health check fails | Check `/health` on port `8000` and the frontend root on port `5173`; increase the start period only if the host is slow. |
 | Code or dependency changes not visible | Rebuild: `docker compose up -d --build`. |
+
+## Phase 1.3 validation
+
+Validation was done on this Docker Compose stack. The table separates automated
+tests, Docker checks and browser-based validation.
+
+| Check | Type | Result |
+|---|---|---|
+| Backend tests (`cd backend && ./.venv/Scripts/python.exe -m pytest`) | Automated tests | 96 passed |
+| Frontend tests (`cd frontend && npm test`) | Automated tests | 7 passed |
+| Frontend production build (`cd frontend && npm run build`) | Build | Successful |
+| `docker compose build` | Image build | Backend and frontend images built |
+| `docker compose ps` | Container status | Both containers running and healthy |
+| `GET http://127.0.0.1:8000/health` | Docker health endpoint | HTTP 200, body `{"status":"healthy","service":"aa014","version":"1.2.0"}` |
+| `GET http://127.0.0.1:5173/health` | Health endpoint through the nginx proxy | HTTP 200, same body |
+| Scenarios A, B, C, D (`POST /api/scenarios/{scenario_id}/run` through `http://127.0.0.1:5173`) | Scenario validation | Results match the expected recommendations in "Sample scenarios" |
+| Scenarios B and D in the browser | Browser-based workflow validation | Recommendation, explanation, evidence, agent trace and audit reference shown; API requests returned 200 or 201 |
+| `docker compose restart` | Restart validation | Both containers healthy again; `GET /api/policy` and `GET /health` through the proxy returned 200 |
+
+The scenario validation confirmed these details for each of the four scenarios:
+
+- The expected actions, priority band and score.
+- The expected rule evaluations from `R01` to `R06`.
+- Five completed agent traces in the defined execution order.
+- Nine evidence items.
+- An audit reference and a matching audit record.
+
+The browser validation used Chromium. The page showed "API connected", and the
+browser console and network log showed no errors.
+
+Not covered by this validation: custom cost event form submission through the
+browser, other browsers, concurrent requests, and overriding the policy
+environment variables. The `POST /api/workflows` endpoint is covered by the
+backend test suite.
 
 ## API endpoints
 
@@ -8108,7 +8163,7 @@ decisions are documented in code:
 - The MVP does not model currency conversion, credits, discounts or commitment
   accounting.
 - Future phases (LangGraph routing, controlled LLM summaries) are out of scope
-  for Phase 1.1.
+  for Phase 1.1 to Phase 1.3.
 </file>
 
 </files>
