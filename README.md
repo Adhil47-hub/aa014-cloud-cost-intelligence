@@ -80,6 +80,129 @@ npm test
 The tests use the built-in Node test runner with the existing `esbuild` and
 `react-dom` packages. No extra test dependency is added.
 
+## Docker (Phase 1.3)
+
+Run the same application with Docker Compose. The backend and frontend run as
+separate services on a private Compose network.
+
+### Prerequisites
+
+- Docker Desktop (Windows/macOS) or Docker Engine with the Compose plugin (Linux).
+- Ports `8000` and `5173` free on `127.0.0.1`.
+- Internet access on the first build to pull base images and packages.
+
+### Files
+
+| File | Purpose |
+|---|---|
+| `backend/Dockerfile` | Python 3.12 slim image, installs `requirements.txt`, starts `uvicorn app.main:app` on `0.0.0.0:8000` |
+| `backend/.dockerignore` | Excludes `.venv`, caches, tests, `.env` files, logs |
+| `frontend/Dockerfile` | Multi-stage build: Node 22 builds the React app, nginx serves the static bundle |
+| `frontend/nginx.conf` | Serves the app and proxies `/api` and `/health` to the `backend` service |
+| `frontend/.dockerignore` | Excludes `node_modules`, `dist`, tests, `.env` files, logs |
+| `docker-compose.yml` | Defines the `backend` and `frontend` services, ports, environment and restart policy |
+
+### Build and run
+
+```bash
+docker compose build
+docker compose up -d
+```
+
+Or build and start in one step:
+
+```bash
+docker compose up -d --build
+```
+
+Check status and logs:
+
+```bash
+docker compose ps
+docker compose logs -f
+```
+
+### URLs
+
+| Service | URL |
+|---|---|
+| Frontend | http://127.0.0.1:5173 |
+| Backend | http://127.0.0.1:8000 |
+| Backend docs | http://127.0.0.1:8000/docs |
+| Backend health | http://127.0.0.1:8000/health |
+| Health through the frontend proxy | http://127.0.0.1:5173/health |
+
+Health response:
+
+```json
+{"status":"healthy","service":"aa014","version":"1.2.0"}
+```
+
+### How the services communicate
+
+JavaScript in the browser cannot resolve Docker service names. The frontend
+image therefore serves the React production build with nginx and uses nginx as
+a reverse proxy:
+
+- Browser → `http://127.0.0.1:5173/api/...` → nginx → `http://backend:8000/api/...`
+- Browser → `http://127.0.0.1:5173/health` → nginx → `http://backend:8000/health`
+
+The frontend keeps its existing relative `/api` base URL, so no build-time API
+URL is needed. Browser requests to the API are same-origin, so no CORS change
+is needed. The backend CORS list stays unchanged for local non-Docker
+`npm run dev` use. The containers keep the existing API contracts.
+
+### Stop
+
+```bash
+docker compose down
+```
+
+This stops and removes the containers and the Compose network. No volumes are
+used.
+
+### Environment configuration
+
+`docker-compose.yml` passes the existing deterministic policy variables to the
+backend with these defaults:
+
+| Variable | Default |
+|---|---|
+| `AA014_MEDIUM_VARIANCE_PERCENT` | `20` |
+| `AA014_HIGH_VARIANCE_PERCENT` | `50` |
+| `AA014_MAX_PERIOD_DAYS` | `31` |
+| `AA014_REQUIRED_TAGS` | `environment,team,cost_center` |
+
+Override them in the shell (Git Bash) before `docker compose up -d`, or put
+them in a local `.env` file next to `docker-compose.yml` (ignored by Git):
+
+```bash
+AA014_HIGH_VARIANCE_PERCENT=60 docker compose up -d
+```
+
+The active policy is visible at `GET /api/policy`.
+
+### In-memory storage in Docker
+
+Workflow contexts and audit records stay in the memory of the backend
+container process. They are not written to disk. They are lost when the
+backend process restarts, for example after `docker compose restart backend`,
+`docker compose down` or a container crash. There is no persistent storage.
+
+### Troubleshooting
+
+| Problem | Check |
+|---|---|
+| `docker` command not found (Windows) | Start Docker Desktop. If the CLI is still not on PATH, add `<DockerDesktop>\resources\bin` to PATH or open a new terminal. |
+| Docker daemon not running | Start Docker Desktop and wait until it is ready (`docker info`). |
+| Port already in use | Stop the local process on `8000` or `5173`, or change the host port in `docker-compose.yml` (left side of `ports`). |
+| Frontend cannot reach backend | Run `docker compose ps`; both services must be `healthy`. Check `docker compose logs backend` and `curl http://127.0.0.1:8000/health`. |
+| CORS error | Use the frontend URL `http://127.0.0.1:5173`; API calls must go through nginx, not directly to port `8000` from another origin. |
+| Incorrect API URL | The production frontend uses the relative path `/api`; there is no build-time API URL. For non-Docker `npm run dev`, set `AA014_API_TARGET` to the backend URL. |
+| Container exits immediately | Read `docker compose logs <service>` for the error. |
+| Health check fails | Check `/health` on port `8000` and the frontend root on port `5173`; increase the start period only if the host is slow. |
+| Code or dependency changes not visible | Rebuild: `docker compose up -d --build`. |
+
 ## API endpoints
 
 | Method | Path | Purpose |
@@ -256,7 +379,10 @@ failure and total domain-agent failure. Run them with `cd frontend && npm test`.
 ## Project structure
 
 ```text
+docker-compose.yml             local Compose setup (backend + frontend)
 backend/
+  Dockerfile                   Python 3.12 slim image, uvicorn entry point
+  .dockerignore
   app/
     main.py                    FastAPI app, CORS, health
     config.py                  configurable FinOpsPolicy (thresholds, tags)
@@ -274,6 +400,9 @@ backend/
   tests/                       96 pytest tests
   requirements.txt
 frontend/
+  Dockerfile                   Node 22 build stage + nginx runtime stage
+  .dockerignore
+  nginx.conf                   static serving + proxy for /api and /health
   src/
     App.tsx                    shell and data loading
     api.ts                     typed API client
@@ -322,7 +451,9 @@ decisions are documented in code:
 
 ## Known limitations
 
-- In-memory stores: workflows and audit records are lost on restart.
+- In-memory stores: workflows and audit records are lost on restart. With
+  Docker Compose they live in the backend container memory and are also lost
+  when the container is restarted or recreated. No persistent storage is used.
 - No authentication; single local analyst.
 - Seeded data only; no cloud billing integration.
 - Severity bands and the priority score are configuration and heuristics, not

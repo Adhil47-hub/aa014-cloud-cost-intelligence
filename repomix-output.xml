@@ -88,7 +88,9 @@ backend/
     test_sample_scenarios.py
     test_variance.py
     test_workflow_orchestrator.py
+  .dockerignore
   .gitignore
+  Dockerfile
   pytest.ini
   requirements.txt
 frontend/
@@ -111,338 +113,223 @@ frontend/
     types.ts
   tests/
     workflow-console.test.mjs
+  .dockerignore
+  Dockerfile
   index.html
+  nginx.conf
   package.json
   tsconfig.json
   vite.config.ts
 .gitignore
+docker-compose.yml
 README.md
 </directory_structure>
 
 <files>
 This section contains the contents of the repository's files.
 
-<file path="frontend/tests/workflow-console.test.mjs">
-import assert from "node:assert/strict";
-import { createRequire } from "node:module";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { after, test } from "node:test";
+<file path="backend/.dockerignore">
+# Version control and local tooling
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+Thumbs.db
 
-import { build } from "esbuild";
+# Python virtual environments and caches
+.venv
+venv
+__pycache__
+*.py[cod]
+*.pyo
+.pytest_cache
 
-const root = path.resolve(import.meta.dirname, "..");
-const outdir = await mkdtemp(path.join(tmpdir(), "aa014-console-test-"));
-const outfile = path.join(outdir, "render.cjs");
+# Local environment files and logs (never bake secrets into the image)
+.env
+.env.*
+*.log
 
-// Bundle the console with the already installed esbuild and react-dom/server.
-// No new test dependency is needed.
-await build({
-  stdin: {
-    contents: `
-      import React from "react";
-      import { renderToStaticMarkup } from "react-dom/server";
-      import { WorkflowConsole } from "./src/components/WorkflowConsole.tsx";
+# Test files and stray Node artifacts are not needed to run the API
+tests
+pytest.ini
+node_modules
+package-lock.json
 
-      export function render(workflow, policy) {
-        return renderToStaticMarkup(
-          React.createElement(WorkflowConsole, { workflow, policy }),
-        );
-      }
-    `,
-    resolveDir: root,
-    loader: "tsx",
-  },
-  bundle: true,
-  platform: "node",
-  format: "cjs",
-  jsx: "automatic",
-  outfile,
-  logLevel: "silent",
-});
+# Repomix snapshot is documentation, not runtime code
+repomix-output.xml
+</file>
 
-const { render } = createRequire(import.meta.url)(outfile);
+<file path="backend/Dockerfile">
+# AA014 backend - FastAPI + deterministic five-agent workflow.
+# The application uses only in-memory stores and seeded Python data, so the
+# image needs no database, volume or local data directory.
+FROM python:3.12-slim
 
-after(async () => {
-  await rm(outdir, { recursive: true, force: true });
-});
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
-const policy = {
-  required_tags: ["environment", "team", "cost_center"],
-  medium_variance_percent: 20,
-  high_variance_percent: 50,
-  max_period_days: 31,
-  allow_automated_resource_shutdown: false,
-};
+WORKDIR /app
 
-const costEvent = {
-  resource_id: "res-test-1",
-  resource_name: "test-vm",
-  resource_type: "Compute",
-  subscription_id: null,
-  currency: "USD",
-  cost_period_start: "2026-11-01",
-  cost_period_end: "2026-11-30",
-  baseline_cost: 10000,
-  current_cost: 18000,
-  budget_threshold: 12000,
-  owner: "team-a",
-  tags: { environment: "prod", team: "a", cost_center: "cc1" },
-  planned_change: false,
-  change_reference: null,
-  change_note: null,
-};
+# Install dependencies first so Docker can reuse this layer.
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
 
-const DOMAIN_AGENTS = [
-  "Cost Intake Agent",
-  "Variance Agent",
-  "Ownership & Tagging Agent",
-  "Budget & Change Agent",
-];
+# Copy the application code (see .dockerignore for exclusions).
+COPY app ./app
 
-function trace(step, agent, status) {
-  return {
-    step,
-    agent,
-    status,
-    summary: `${agent} ${status.toLowerCase()}.`,
-    output: null,
-    started_at: "2026-11-30T10:00:00Z",
-    duration_ms: 1.5,
-  };
+EXPOSE 8000
+
+# Existing health endpoint: GET /health -> {"status": "healthy", ...}
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=5 \
+    CMD python -c "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"
+
+# Bind to 0.0.0.0 inside the container so the frontend service can reach it.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+</file>
+
+<file path="frontend/.dockerignore">
+# Version control and local tooling
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# Dependencies and old build output (recreated inside the image)
+node_modules
+dist
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Local environment files and logs (never bake secrets into the image)
+.env
+.env.*
+*.log
+
+# Frontend tests are not needed for the production build
+tests
+
+# Repomix snapshot is documentation, not build input
+repomix-output.xml
+</file>
+
+<file path="frontend/Dockerfile">
+# AA014 frontend - multi-stage build.
+# Stage 1: build the React/Vite production bundle.
+# Stage 2: serve the static files with nginx and proxy /api and /health to the
+#          backend service. The browser only talks to this nginx origin, which
+#          matches the existing relative "/api" base URL and avoids CORS.
+
+FROM node:22-alpine AS build
+
+WORKDIR /app
+
+# Install exact dependencies from the lockfile first.
+COPY package.json package-lock.json ./
+RUN npm ci
+
+# Copy the frontend source and build the production bundle.
+COPY . .
+RUN npm run build
+
+FROM nginx:1.27-alpine AS runtime
+
+# nginx config: static SPA fallback + reverse proxy to the backend service.
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+
+EXPOSE 80
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=5 \
+    CMD wget -q --spider http://127.0.0.1/ || exit 1
+
+CMD ["nginx", "-g", "daemon off;"]
+</file>
+
+<file path="frontend/nginx.conf">
+# AA014 frontend proxy.
+# The browser loads the React app from this nginx server and calls /api and
+# /health on the same origin. nginx forwards those requests to the Docker
+# Compose service named "backend" on port 8000.
+
+server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Docker's embedded DNS. Resolving "backend" at request time keeps the
+    # proxy working if the backend container is restarted with a new address.
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $backend http://backend:8000;
+
+    location /api/ {
+        proxy_pass $backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location = /health {
+        proxy_pass $backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Static files and fallback to index.html for the single-page app.
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
 }
+</file>
 
-function makeWorkflow(overrides = {}) {
-  return {
-    workflow_id: "WF-TEST0001",
-    scenario_id: null,
-    status: "COMPLETED",
-    cost_event: costEvent,
-    validated_event: costEvent,
-    validation_result: {
-      is_valid: true,
-      errors: [],
-      warnings: [],
-      checked_fields: [],
-      period_days: 30,
-    },
-    variance_metrics: null,
-    ownership_status: null,
-    budget_flags: null,
-    change_context: {},
-    agent_outputs: [],
-    final_recommendation: null,
-    explanation: null,
-    audit_reference: null,
-    errors: [],
-    submitted_at: "2026-11-30T10:00:00Z",
-    completed_at: "2026-11-30T10:00:01Z",
-    ...overrides,
-  };
-}
+<file path="docker-compose.yml">
+# AA014 - Cloud Cost Anomaly Review Intelligence (local Docker Compose)
+#
+# Services:
+#   backend  - FastAPI + deterministic five-agent workflow (in-memory stores)
+#   frontend - nginx serving the React production build and proxying /api and
+#              /health to the backend service
+#
+# URLs on the host:
+#   Frontend: http://127.0.0.1:5173
+#   Backend:  http://127.0.0.1:8000
+#   Health:   http://127.0.0.1:8000/health (also http://127.0.0.1:5173/health)
 
-function stageChunk(html, title) {
-  const steps = html.split('<li class="flow-step').slice(1);
-  const step = steps.find((chunk) => chunk.includes(`<strong>${title}</strong>`));
-  assert.ok(step, `stage "${title}" was not rendered`);
-  return step.split("</li>")[0];
-}
+services:
+  backend:
+    build:
+      context: ./backend
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      # Deterministic FinOps policy (defaults match app/config.py).
+      AA014_MEDIUM_VARIANCE_PERCENT: ${AA014_MEDIUM_VARIANCE_PERCENT:-20}
+      AA014_HIGH_VARIANCE_PERCENT: ${AA014_HIGH_VARIANCE_PERCENT:-50}
+      AA014_MAX_PERIOD_DAYS: ${AA014_MAX_PERIOD_DAYS:-31}
+      AA014_REQUIRED_TAGS: ${AA014_REQUIRED_TAGS:-environment,team,cost_center}
+    restart: unless-stopped
 
-function stageStatus(html, title) {
-  const chunk = stageChunk(html, title);
-  const state = chunk.match(/^ ([a-z_]+)"/);
-  const badge = chunk.match(/<span class="badge [^"]+">([^<]+)<\/span>/);
-  assert.ok(state, `stage "${title}" has no state class`);
-  assert.ok(badge, `stage "${title}" has no badge`);
-  return { state: state[1], label: badge[1] };
-}
-
-function agentChunk(html, agentName) {
-  const steps = html.split('<li class="agent-step').slice(1);
-  const escapedName = agentName.replace(/&/g, "&amp;");
-  const step = steps.find((chunk) =>
-    chunk.includes(`<strong>${escapedName}</strong>`),
-  );
-  assert.ok(step, `agent "${agentName}" was not rendered`);
-  return step.split("</li>")[0];
-}
-
-function agentBadge(html, agentName) {
-  const chunk = agentChunk(html, agentName);
-  const badge = chunk.match(/<span class="badge [^"]+">([^<]+)<\/span>/);
-  assert.ok(badge, `agent "${agentName}" has no status badge`);
-  return badge[1];
-}
-
-test("successful execution shows Domain agents as COMPLETED in order", () => {
-  const html = render(
-    makeWorkflow({
-      agent_outputs: [
-        trace(1, "Cost Intake Agent", "COMPLETED"),
-        trace(2, "Variance Agent", "COMPLETED"),
-        trace(3, "Ownership & Tagging Agent", "COMPLETED"),
-        trace(4, "Budget & Change Agent", "COMPLETED"),
-        trace(5, "FinOps Decision Agent", "COMPLETED"),
-      ],
-    }),
-    policy,
-  );
-
-  const domain = stageStatus(html, "Domain agents");
-  assert.equal(domain.label, "COMPLETED");
-  assert.equal(domain.state, "completed");
-  assert.match(
-    stageChunk(html, "Domain agents"),
-    /4 of 4 domain agents completed in order: Cost Intake Agent → Variance Agent → Ownership &amp; Tagging Agent → Budget &amp; Change Agent/,
-  );
-  for (const agent of DOMAIN_AGENTS) {
-    assert.equal(agentBadge(html, agent), "COMPLETED");
-  }
-});
-
-test("invalid input shows Domain agents as NOT EXECUTED", () => {
-  const html = render(
-    makeWorkflow({
-      status: "INVALID_INPUT",
-      validated_event: null,
-      validation_result: {
-        is_valid: false,
-        errors: ["baseline_cost must be greater than zero."],
-        warnings: [],
-        checked_fields: [],
-        period_days: 30,
-      },
-      agent_outputs: [
-        trace(1, "Cost Intake Agent", "COMPLETED"),
-        trace(2, "FinOps Decision Agent", "COMPLETED"),
-      ],
-    }),
-    policy,
-  );
-
-  const domain = stageStatus(html, "Domain agents");
-  assert.equal(domain.label, "NOT EXECUTED");
-  assert.equal(domain.state, "not_executed");
-  assert.match(
-    stageChunk(html, "Domain agents"),
-    /Input validation failed, so domain-agent analysis did not run/,
-  );
-  assert.equal(agentBadge(html, "Variance Agent"), "NOT EXECUTED");
-  assert.equal(agentBadge(html, "Ownership & Tagging Agent"), "NOT EXECUTED");
-  assert.equal(agentBadge(html, "Budget & Change Agent"), "NOT EXECUTED");
-  assert.equal(agentBadge(html, "Cost Intake Agent"), "COMPLETED");
-});
-
-test("partial domain-agent failure shows PARTIALLY COMPLETED", () => {
-  const html = render(
-    makeWorkflow({
-      status: "FAILED",
-      agent_outputs: [
-        trace(1, "Cost Intake Agent", "COMPLETED"),
-        trace(2, "Variance Agent", "FAILED"),
-        trace(3, "Ownership & Tagging Agent", "COMPLETED"),
-        trace(4, "Budget & Change Agent", "COMPLETED"),
-        trace(5, "FinOps Decision Agent", "COMPLETED"),
-      ],
-    }),
-    policy,
-  );
-
-  const domain = stageStatus(html, "Domain agents");
-  assert.equal(domain.label, "PARTIALLY COMPLETED");
-  assert.equal(domain.state, "partially_completed");
-  assert.match(
-    stageChunk(html, "Domain agents"),
-    /3 of 4 domain agents completed and 1 failed/,
-  );
-  assert.match(
-    stageChunk(html, "Domain agents"),
-    /Cost Intake Agent \(COMPLETED\) → Variance Agent \(FAILED\)/,
-  );
-  assert.equal(agentBadge(html, "Variance Agent"), "FAILED");
-  assert.equal(agentBadge(html, "Ownership & Tagging Agent"), "COMPLETED");
-});
-
-test("total domain-agent failure shows FAILED", () => {
-  const html = render(
-    makeWorkflow({
-      status: "FAILED",
-      agent_outputs: [
-        trace(1, "Cost Intake Agent", "FAILED"),
-        trace(2, "Variance Agent", "FAILED"),
-        trace(3, "Ownership & Tagging Agent", "FAILED"),
-        trace(4, "Budget & Change Agent", "FAILED"),
-        trace(5, "FinOps Decision Agent", "COMPLETED"),
-      ],
-    }),
-    policy,
-  );
-
-  const domain = stageStatus(html, "Domain agents");
-  assert.equal(domain.label, "FAILED");
-  assert.equal(domain.state, "failed");
-  assert.match(
-    stageChunk(html, "Domain agents"),
-    /No domain agent completed; 4 failed/,
-  );
-  for (const agent of DOMAIN_AGENTS) {
-    assert.equal(agentBadge(html, agent), "FAILED");
-  }
-});
-
-test("failed intake without completed domain agent shows FAILED, not NOT EXECUTED", () => {
-  const html = render(
-    makeWorkflow({
-      status: "INVALID_INPUT",
-      validated_event: null,
-      validation_result: null,
-      agent_outputs: [
-        trace(1, "Cost Intake Agent", "FAILED"),
-        trace(2, "FinOps Decision Agent", "COMPLETED"),
-      ],
-    }),
-    policy,
-  );
-
-  const domain = stageStatus(html, "Domain agents");
-  assert.equal(domain.label, "FAILED");
-  assert.equal(domain.state, "failed");
-});
-
-test("no workflow shows Domain agents as IDLE", () => {
-  const html = render(null, policy);
-  const domain = stageStatus(html, "Domain agents");
-  assert.equal(domain.label, "IDLE");
-  assert.equal(domain.state, "idle");
-  assert.match(html, /Context Builder initializes one run-scoped shared workflow context/);
-});
-
-test("console labels reconstructed input accurately and separates producers from recorders", () => {
-  const html = render(
-    makeWorkflow({
-      agent_outputs: [
-        trace(1, "Cost Intake Agent", "COMPLETED"),
-        trace(2, "Variance Agent", "COMPLETED"),
-        trace(3, "Ownership & Tagging Agent", "COMPLETED"),
-        trace(4, "Budget & Change Agent", "COMPLETED"),
-        trace(5, "FinOps Decision Agent", "COMPLETED"),
-      ],
-    }),
-    policy,
-  );
-
-  assert.match(html, /Relevant input reconstructed from workflow context/);
-  assert.match(html, /not a record of the exact input received at execution time/);
-  assert.doesNotMatch(html, /Input used/);
-  assert.match(html, /<th>Produced by<\/th>/);
-  assert.match(html, /<th>Recorded by<\/th>/);
-  assert.match(html, /Domain agents return structured outputs/);
-  assert.match(html, /FinOps Decision Agent receives the WorkflowContext directly/);
-  assert.doesNotMatch(html, /Every agent reads from it/);
-  assert.doesNotMatch(html, /Reads from context/);
-  assert.doesNotMatch(html, /Writes to context/);
-});
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "127.0.0.1:5173:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
 </file>
 
 <file path="backend/app/agents/__init__.py">
@@ -2802,79 +2689,6 @@ export function BudgetPanel({ event, budget }: Props) {
 }
 </file>
 
-<file path="frontend/src/components/CostTrend.tsx">
-import type { MonthlySpend } from "../types";
-import { formatMoney } from "./ui";
-
-interface Props {
-  history: MonthlySpend[];
-  currentLabel: string;
-  currentCost: number;
-  baselineCost: number;
-  currency: string;
-}
-
-export function CostTrend({
-  history,
-  currentLabel,
-  currentCost,
-  baselineCost,
-  currency,
-}: Props) {
-  const points = [
-    ...history.map((item) => ({ label: item.month, cost: item.cost, current: false })),
-    { label: currentLabel, cost: currentCost, current: true },
-  ];
-  const max = Math.max(...points.map((point) => point.cost), baselineCost, 1);
-  const baselinePercent = Math.min(
-    Math.max((baselineCost / max) * 100, 0),
-    100,
-  );
-
-  return (
-    <div className="trend">
-      <div className="trend-plot">
-        <div
-          className="trend-baseline"
-          style={{ bottom: `${baselinePercent}%` }}
-        >
-          <span>Baseline {formatMoney(baselineCost, currency)}</span>
-        </div>
-        <div className="trend-bars">
-          {points.map((point) => (
-            <div
-              className="trend-column"
-              key={`${point.label}-${point.current}`}
-            >
-              <div
-                className={`trend-bar ${point.current ? "current" : ""}`}
-                style={{ height: `${Math.max((point.cost / max) * 100, 2)}%` }}
-                title={`${point.label}: ${formatMoney(point.cost, currency)}`}
-              >
-                <span className="trend-value">
-                  {formatMoney(point.cost, currency)}
-                </span>
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-      <div className="trend-labels">
-        {points.map((point) => (
-          <div
-            className="trend-label"
-            key={`${point.label}-${point.current}`}
-          >
-            {point.label}
-            {point.current ? " (current)" : ""}
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-</file>
-
 <file path="frontend/src/components/EventForm.tsx">
 import { useState } from "react";
 
@@ -3178,822 +2992,6 @@ export function Field({
 }
 </file>
 
-<file path="frontend/src/components/WorkflowConsole.tsx">
-import type {
-  AgentTrace,
-  FinOpsPolicy,
-  WorkflowContext,
-} from "../types";
-import { formatDateTime, formatMoney, formatSignedPercent } from "./ui";
-
-interface AgentInfo {
-  name: string;
-  responsibility: string;
-  inputs: string;
-  output: string;
-}
-
-// Names match the AGENT_NAME constants in backend/app/agents/*.
-const AGENTS: AgentInfo[] = [
-  {
-    name: "Cost Intake Agent",
-    responsibility:
-      "Validates and normalises the cost event: identifiers, cost period, baseline and numeric fields.",
-    inputs:
-      "cost_event and the active FinOps policy, passed by the orchestrator.",
-    output:
-      "returns validated_event and validation_result; the orchestrator records both in the context.",
-  },
-  {
-    name: "Variance Agent",
-    responsibility:
-      "Calculates the absolute and percentage variance and assigns the severity band from the active policy.",
-    inputs:
-      "validated_event and the active FinOps policy, passed by the orchestrator.",
-    output:
-      "returns variance_metrics; the orchestrator records it in the context.",
-  },
-  {
-    name: "Ownership & Tagging Agent",
-    responsibility:
-      "Checks that the resource has a recorded owner and every required cost-allocation tag.",
-    inputs:
-      "validated_event and the active FinOps policy, passed by the orchestrator.",
-    output:
-      "returns ownership_status; the orchestrator records it in the context.",
-  },
-  {
-    name: "Budget & Change Agent",
-    responsibility:
-      "Compares current spend with the budget threshold and produces the known planned-change context.",
-    inputs:
-      "validated_event and the active FinOps policy, passed by the orchestrator.",
-    output:
-      "returns budget_flags and change_context; the orchestrator records both in the context.",
-  },
-  {
-    name: "FinOps Decision Agent",
-    responsibility:
-      "Evaluates every deterministic rule independently and keeps all applicable actions with evidence, priority and score.",
-    inputs:
-      "the WorkflowContext directly, plus the active FinOps policy. It evaluates the available agent outputs in the context.",
-    output:
-      "returns final_recommendation; the orchestrator records it in the context.",
-  },
-];
-
-const DECISION_AGENT_NAME = "FinOps Decision Agent";
-
-// The four domain agents. The FinOps Decision Agent is not counted in the
-// Domain Agents stage status.
-const DOMAIN_AGENT_NAMES: string[] = AGENTS.filter(
-  (agent) => agent.name !== DECISION_AGENT_NAME,
-).map((agent) => agent.name);
-
-// One entry per field of WorkflowContext (backend/app/models/workflow_context.py).
-// The producer creates the value; the recorder stores it in the context.
-const CONTEXT_FIELDS: {
-  field: string;
-  producer: string;
-  recorder: string;
-}[] = [
-  { field: "workflow_id", producer: "Context Builder", recorder: "Context Builder" },
-  { field: "scenario_id", producer: "Context Builder", recorder: "Context Builder" },
-  { field: "status", producer: "Orchestrator", recorder: "Orchestrator" },
-  { field: "cost_event", producer: "Business input", recorder: "Context Builder" },
-  { field: "validated_event", producer: "Cost Intake Agent", recorder: "Orchestrator" },
-  { field: "validation_result", producer: "Cost Intake Agent", recorder: "Orchestrator" },
-  { field: "variance_metrics", producer: "Variance Agent", recorder: "Orchestrator" },
-  {
-    field: "ownership_status",
-    producer: "Ownership & Tagging Agent",
-    recorder: "Orchestrator",
-  },
-  { field: "budget_flags", producer: "Budget & Change Agent", recorder: "Orchestrator" },
-  { field: "change_context", producer: "Budget & Change Agent", recorder: "Orchestrator" },
-  {
-    field: "agent_outputs",
-    producer: "Orchestrator (execution trace)",
-    recorder: "Orchestrator",
-  },
-  {
-    field: "final_recommendation",
-    producer: "FinOps Decision Agent",
-    recorder: "Orchestrator",
-  },
-  { field: "explanation", producer: "Explanation service", recorder: "Orchestrator" },
-  { field: "audit_reference", producer: "Audit service", recorder: "Orchestrator" },
-  { field: "errors", producer: "Orchestrator", recorder: "Orchestrator" },
-  { field: "submitted_at", producer: "Context Builder", recorder: "Context Builder" },
-  { field: "completed_at", producer: "Orchestrator", recorder: "Orchestrator" },
-];
-
-interface ContextCell {
-  state: "set" | "empty";
-  value: string;
-}
-
-function setValue(value: string): ContextCell {
-  return { state: "set", value };
-}
-
-function emptyValue(value: string): ContextCell {
-  return { state: "empty", value };
-}
-
-function asArray<T>(value: T[] | null | undefined): T[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function safeMoney(value: unknown, currency: string): string {
-  return typeof value === "number" && Number.isFinite(value)
-    ? formatMoney(value, currency)
-    : "—";
-}
-
-function safePercent(value: unknown): string {
-  return typeof value === "number" && Number.isFinite(value)
-    ? formatSignedPercent(value)
-    : "—";
-}
-
-function safeDateTime(value: unknown): string {
-  return typeof value === "string" && !Number.isNaN(Date.parse(value))
-    ? formatDateTime(value)
-    : "—";
-}
-
-function contextCell(field: string, workflow: WorkflowContext): ContextCell {
-  const costEvent = workflow.cost_event;
-  const currency = costEvent?.currency ?? "";
-  switch (field) {
-    case "workflow_id":
-      return setValue(workflow.workflow_id || "not set");
-    case "scenario_id":
-      return workflow.scenario_id
-        ? setValue(workflow.scenario_id)
-        : emptyValue("not a seeded scenario");
-    case "status":
-      return setValue(workflow.status || "unknown");
-    case "cost_event": {
-      if (!costEvent) {
-        return emptyValue("not set");
-      }
-      return setValue(
-        `${costEvent.resource_name ?? "unknown resource"} (${costEvent.resource_id ?? "no id"}) · ${costEvent.cost_period_start ?? "—"} to ${costEvent.cost_period_end ?? "—"}`,
-      );
-    }
-    case "validated_event":
-      return workflow.validated_event
-        ? setValue("normalised copy of the cost event")
-        : emptyValue("not set");
-    case "validation_result": {
-      const validation = workflow.validation_result;
-      if (!validation) {
-        return emptyValue("not set");
-      }
-      return setValue(
-        validation.is_valid
-          ? `valid · ${validation.period_days ?? "—"}-day cost period`
-          : `rejected · ${asArray(validation.errors).length} validation error(s)`,
-      );
-    }
-    case "variance_metrics": {
-      const variance = workflow.variance_metrics;
-      return variance
-        ? setValue(
-            `${variance.direction ?? "UNKNOWN"} ${safePercent(variance.percentage_variance)} · severity ${variance.severity ?? "UNKNOWN"}`,
-          )
-        : emptyValue("not set");
-    }
-    case "ownership_status": {
-      const ownership = workflow.ownership_status;
-      if (!ownership) {
-        return emptyValue("not set");
-      }
-      return setValue(
-        ownership.is_compliant
-          ? "owner found · all required tags present"
-          : `gaps: ${asArray(ownership.missing_metadata).join(", ") || "unknown"}`,
-      );
-    }
-    case "budget_flags": {
-      const budget = workflow.budget_flags;
-      if (!budget) {
-        return emptyValue("not set");
-      }
-      const utilisation =
-        typeof budget.budget_utilisation_percent === "number" &&
-        Number.isFinite(budget.budget_utilisation_percent)
-          ? `${budget.budget_utilisation_percent.toFixed(2)}% utilisation`
-          : "utilisation not set";
-      return setValue(
-        `${budget.budget_breached ? `breached by ${safeMoney(budget.budget_excess, currency)}` : "within budget"} · ${utilisation}`,
-      );
-    }
-    case "change_context": {
-      const count = Object.keys(workflow.change_context ?? {}).length;
-      return count > 0
-        ? setValue(`${count} fields recorded`)
-        : emptyValue("not set");
-    }
-    case "agent_outputs": {
-      const outputs = asArray(workflow.agent_outputs).filter(
-        (trace) => trace?.agent !== undefined,
-      );
-      return outputs.length > 0
-        ? setValue(
-            `${outputs.length} trace(s): ${outputs.map((trace) => trace.agent ?? "unknown agent").join(" → ")}`,
-          )
-        : emptyValue("not started");
-    }
-    case "final_recommendation": {
-      const decision = workflow.final_recommendation;
-      if (!decision) {
-        return emptyValue("not set");
-      }
-      const actions = asArray(decision.actions);
-      return setValue(
-        `${actions.join(", ") || "no action"} · ${decision.decision_status ?? "unknown"} · priority ${decision.priority ?? "—"} · score ${decision.score ?? "—"}`,
-      );
-    }
-    case "explanation":
-      return workflow.explanation?.headline
-        ? setValue(workflow.explanation.headline)
-        : emptyValue("not set");
-    case "audit_reference":
-      return workflow.audit_reference
-        ? setValue(workflow.audit_reference)
-        : emptyValue("not recorded");
-    case "errors": {
-      const errors = asArray(workflow.errors);
-      return errors.length > 0
-        ? setValue(
-            `${errors.length} error(s): ${errors.join(" | ")}`,
-          )
-        : emptyValue("none");
-    }
-    case "submitted_at":
-      return setValue(safeDateTime(workflow.submitted_at));
-    case "completed_at":
-      return workflow.completed_at
-        ? setValue(safeDateTime(workflow.completed_at))
-        : emptyValue("not set");
-    default:
-      return emptyValue("—");
-  }
-}
-
-// Reconstructs contextual details from the final workflow context. These are
-// not a record of the exact input received by the agent at execution time.
-function reconstructedInputFacts(
-  agentName: string,
-  workflow: WorkflowContext,
-  policy: FinOpsPolicy | null,
-): string[] {
-  const event = workflow.validated_event ?? workflow.cost_event;
-  const currency = workflow.cost_event?.currency ?? "";
-  if (!event) {
-    return ["No cost event is available in the workflow context."];
-  }
-  switch (agentName) {
-    case "Cost Intake Agent": {
-      const input = workflow.cost_event;
-      if (!input) {
-        return ["cost_event is missing from the workflow context."];
-      }
-      return [
-        `cost_event.resource_id: ${input.resource_id ?? "missing"} (${input.resource_type ?? "unknown type"})`,
-        `cost_event period: ${input.cost_period_start ?? "—"} to ${input.cost_period_end ?? "—"}`,
-        `cost_event.baseline_cost: ${safeMoney(input.baseline_cost, currency)}`,
-        `cost_event.current_cost: ${safeMoney(input.current_cost, currency)}`,
-        `cost_event.budget_threshold: ${safeMoney(input.budget_threshold, currency)}`,
-        `cost_event.planned_change: ${input.planned_change ? "yes" : "no"}${
-          input.change_reference ? ` (${input.change_reference})` : ""
-        }`,
-        `cost_event.owner: ${input.owner ?? "missing"}; tags present: ${Object.keys(input.tags ?? {}).length}`,
-      ];
-    }
-    case "Variance Agent": {
-      const bands = workflow.variance_metrics?.thresholds;
-      const medium =
-        bands?.medium_variance_percent ?? policy?.medium_variance_percent;
-      const high = bands?.high_variance_percent ?? policy?.high_variance_percent;
-      return [
-        `validated_event.baseline_cost: ${safeMoney(event.baseline_cost, currency)}`,
-        `validated_event.current_cost: ${safeMoney(event.current_cost, currency)}`,
-        `policy bands: MEDIUM ≥ ${medium ?? "—"}%, HIGH ≥ ${high ?? "—"}%`,
-      ];
-    }
-    case "Ownership & Tagging Agent": {
-      const required =
-        workflow.ownership_status?.required_tags ?? policy?.required_tags ?? [];
-      const tags = Object.entries(event.tags ?? {});
-      return [
-        `validated_event.owner: ${event.owner ?? "missing"}`,
-        `validated_event.tags: ${
-          tags.length === 0
-            ? "none"
-            : tags.map(([key, value]) => `${key}=${value}`).join(", ")
-        }`,
-        `policy required_tags: ${asArray(required).join(", ") || "none"}`,
-      ];
-    }
-    case "Budget & Change Agent":
-      return [
-        `validated_event.current_cost: ${safeMoney(event.current_cost, currency)}`,
-        `validated_event.budget_threshold: ${safeMoney(event.budget_threshold, currency)}`,
-        `validated_event.planned_change: ${event.planned_change ? "yes" : "no"}; change_reference: ${event.change_reference ?? "none"}`,
-      ];
-    case "FinOps Decision Agent": {
-      const validation = workflow.validation_result;
-      const variance = workflow.variance_metrics;
-      const ownership = workflow.ownership_status;
-      const budget = workflow.budget_flags;
-      const facts: string[] = [
-        `validation_result: ${
-          validation ? (validation.is_valid ? "valid" : "rejected") : "missing"
-        }`,
-      ];
-      if (variance) {
-        facts.push(
-          `variance_metrics: ${variance.direction ?? "UNKNOWN"} ${safePercent(variance.percentage_variance)} · ${variance.severity ?? "UNKNOWN"}`,
-        );
-      }
-      if (ownership) {
-        facts.push(
-          `ownership_status: ${
-            ownership.is_compliant
-              ? "compliant"
-              : `gaps (${asArray(ownership.missing_metadata).join(", ") || "unknown"})`
-          }`,
-        );
-      }
-      if (budget) {
-        facts.push(
-          `budget_flags: ${
-            budget.budget_breached
-              ? `breached by ${safeMoney(budget.budget_excess, currency)}`
-              : "within budget"
-          }; planned change: ${budget.planned_change ? "yes" : "no"}`,
-        );
-      }
-      return facts;
-    }
-    default:
-      return [];
-  }
-}
-
-type FlowState =
-  | "completed"
-  | "partially_completed"
-  | "failed"
-  | "not_executed"
-  | "idle";
-
-interface FlowStage {
-  title: string;
-  detail: string;
-  state: FlowState;
-}
-
-const FLOW_BADGE: Record<FlowState, { label: string; className: string }> = {
-  completed: { label: "COMPLETED", className: "tag-ok" },
-  partially_completed: {
-    label: "PARTIALLY COMPLETED",
-    className: "severity-medium",
-  },
-  failed: { label: "FAILED", className: "trace-failed" },
-  not_executed: { label: "NOT EXECUTED", className: "trace-skipped" },
-  idle: { label: "IDLE", className: "neutral" },
-};
-
-function isValidTrace(trace: AgentTrace | null | undefined): trace is AgentTrace {
-  return (
-    typeof trace?.agent === "string" &&
-    trace.agent !== "" &&
-    typeof trace.status === "string"
-  );
-}
-
-function domainStageState(
-  workflow: WorkflowContext,
-  domainTraces: AgentTrace[],
-): FlowState {
-  const completed = domainTraces.filter(
-    (trace) => trace.status === "COMPLETED",
-  ).length;
-  const failed = domainTraces.filter(
-    (trace) => trace.status === "FAILED",
-  ).length;
-
-  // A failed intake with no completed domain agent is a total failure, even
-  // when the workflow status is INVALID_INPUT.
-  if (failed > 0 && completed === 0) {
-    return "failed";
-  }
-  if (
-    workflow.status === "INVALID_INPUT" ||
-    workflow.validation_result?.is_valid === false
-  ) {
-    return "not_executed";
-  }
-  if (completed === DOMAIN_AGENT_NAMES.length && failed === 0) {
-    return "completed";
-  }
-  if (completed > 0) {
-    return "partially_completed";
-  }
-  if (failed > 0) {
-    return "failed";
-  }
-  return "not_executed";
-}
-
-function buildFlow(
-  workflow: WorkflowContext | null,
-  populatedContextFields: number,
-): FlowStage[] {
-  if (!workflow) {
-    return [
-      {
-        title: "Business input",
-        detail:
-          "Select a seeded anomaly and press “Run anomaly review”, or submit a cost event below.",
-        state: "idle",
-      },
-      {
-        title: "Context builder",
-        detail:
-          "The Context Builder initializes one run-scoped shared workflow context with a new workflow ID.",
-        state: "idle",
-      },
-      {
-        title: "Run-scoped shared workflow context",
-        detail: `Holds the input, agent outputs, decision, explanation and audit reference for this run only (${CONTEXT_FIELDS.length} fields, not permanent memory). The orchestrator records the agent outputs in it.`,
-        state: "idle",
-      },
-      {
-        title: "Domain agents",
-        detail:
-          "Cost Intake → Variance → Ownership & Tagging → Budget & Change. The orchestrator runs them in this order, passes the required inputs and policy, and records their outputs in the context.",
-        state: "idle",
-      },
-      {
-        title: "Rules, scoring and evidence",
-        detail:
-          "The FinOps Decision Agent receives the WorkflowContext directly and evaluates every rule independently. No rule suppresses another.",
-        state: "idle",
-      },
-      {
-        title: "Decision / recommendation",
-        detail:
-          "The FinOps Decision Agent returns all applicable actions with priority, score and evidence.",
-        state: "idle",
-      },
-      {
-        title: "Explanation",
-        detail:
-          "Built from the workflow context only. It never adds evidence that the agents did not produce.",
-        state: "idle",
-      },
-      {
-        title: "Audit",
-        detail:
-          "An in-memory audit record stores the input, agent sequence, outputs, rules and final actions.",
-        state: "idle",
-      },
-    ];
-  }
-
-  const decision = workflow.final_recommendation;
-  const traces = asArray<AgentTrace | null | undefined>(workflow.agent_outputs);
-  const domainTraces = traces.filter(
-    (trace): trace is AgentTrace =>
-      isValidTrace(trace) && DOMAIN_AGENT_NAMES.includes(trace.agent),
-  );
-  const decisionTrace = traces.find(
-    (trace) => trace?.agent === DECISION_AGENT_NAME,
-  );
-  const decisionFailed = decisionTrace?.status === "FAILED";
-
-  const completedDomain = domainTraces.filter(
-    (trace) => trace.status === "COMPLETED",
-  ).length;
-  const failedDomain = domainTraces.filter(
-    (trace) => trace.status === "FAILED",
-  ).length;
-  const domainState = domainStageState(workflow, domainTraces);
-  const recordedOrder = domainTraces
-    .map((trace) => `${trace.agent} (${trace.status})`)
-    .join(" → ");
-  const agentNames = domainTraces
-    .map((trace) => trace.agent)
-    .join(" → ");
-
-  let domainDetail: string;
-  switch (domainState) {
-    case "completed":
-      domainDetail = `${completedDomain} of ${DOMAIN_AGENT_NAMES.length} domain agents completed in order: ${agentNames}.`;
-      break;
-    case "partially_completed":
-      domainDetail = `${completedDomain} of ${DOMAIN_AGENT_NAMES.length} domain agents completed and ${failedDomain} failed. Run order: ${recordedOrder}. Workflow status: ${workflow.status || "unknown"}.`;
-      break;
-    case "failed":
-      domainDetail = `No domain agent completed; ${failedDomain} failed. Run order: ${recordedOrder}. Workflow status: ${workflow.status || "unknown"}.`;
-      break;
-    default:
-      domainDetail =
-        workflow.status === "INVALID_INPUT" ||
-        workflow.validation_result?.is_valid === false
-          ? "Input validation failed, so domain-agent analysis did not run. Workflow status: INVALID_INPUT."
-          : "No domain agent trace is recorded for this run.";
-  }
-
-  const stages: FlowStage[] = [
-    {
-      title: "Business input",
-      detail: `${workflow.scenario_id ?? "Submitted cost event"} · ${workflow.cost_event?.resource_name ?? "unknown resource"} (${workflow.cost_event?.resource_id ?? "no id"})`,
-      state: "completed",
-    },
-    {
-      title: "Context builder",
-      detail: `The Context Builder initialized workflow ${workflow.workflow_id || "unknown workflow"} for this run.`,
-      state: "completed",
-    },
-    {
-      title: "Run-scoped shared workflow context",
-      detail: `${populatedContextFields} of ${CONTEXT_FIELDS.length} context fields populated. The orchestrator records the agent outputs, decision, explanation and audit reference in the context.`,
-      state: "completed",
-    },
-    {
-      title: "Domain agents",
-      detail: domainDetail,
-      state: domainState,
-    },
-  ];
-
-  const ruleEvaluations = asArray(decision?.rule_evaluations);
-  const triggeredRules = asArray(decision?.triggered_rules);
-  const evidence = asArray(decision?.evidence);
-  const actions = asArray(decision?.actions);
-
-  if (decisionFailed) {
-    stages.push({
-      title: "Rules, scoring and evidence",
-      detail: "The FinOps Decision Agent failed; rules were not evaluated.",
-      state: "failed",
-    });
-  } else if (decision && ruleEvaluations.length > 0) {
-    stages.push({
-      title: "Rules, scoring and evidence",
-      detail: `${triggeredRules.length} rule(s) triggered · priority ${decision.priority ?? "—"} · score ${decision.score ?? "—"} · ${evidence.length} evidence item(s). Evaluated by the FinOps Decision Agent.`,
-      state: "completed",
-    });
-  } else if (decision) {
-    stages.push({
-      title: "Rules, scoring and evidence",
-      detail: `Rules were not evaluated (${decision.decision_status ?? "unknown"}). No recommendation is produced from invalid or incomplete input.`,
-      state: "not_executed",
-    });
-  } else {
-    stages.push({
-      title: "Rules, scoring and evidence",
-      detail: "Not run: the FinOps Decision Agent produced no output.",
-      state: "not_executed",
-    });
-  }
-
-  stages.push({
-    title: "Decision / recommendation",
-    detail: decisionFailed
-      ? "The FinOps Decision Agent failed and produced no decision output."
-      : decision
-        ? actions.length > 0
-          ? `${decision.decision_status ?? "UNKNOWN"}: ${actions.join(", ")} from the FinOps Decision Agent.`
-          : `${decision.decision_status ?? "UNKNOWN"}: no action returned by the FinOps Decision Agent.`
-        : "No decision output was produced.",
-    state: decisionFailed
-      ? "failed"
-      : decision && decision.decision_status === "RECOMMENDED"
-        ? "completed"
-        : "not_executed",
-  });
-
-  stages.push({
-    title: "Explanation",
-    detail:
-      workflow.explanation?.headline ??
-      "No explanation headline was recorded for this run.",
-    state: workflow.explanation ? "completed" : "not_executed",
-  });
-
-  stages.push({
-    title: "Audit",
-    detail: workflow.audit_reference
-      ? `Audit record ${workflow.audit_reference} stores the input reference, agent sequence, outputs, rules and final actions.`
-      : "No audit record was written for this run.",
-    state: workflow.audit_reference ? "completed" : "not_executed",
-  });
-
-  return stages;
-}
-
-interface Props {
-  workflow: WorkflowContext | null;
-  policy: FinOpsPolicy | null;
-}
-
-export function WorkflowConsole({ workflow, policy }: Props) {
-  const cells = CONTEXT_FIELDS.map((entry) => ({
-    ...entry,
-    cell: workflow
-      ? contextCell(entry.field, workflow)
-      : emptyValue("not started"),
-  }));
-  const populated = cells.filter((entry) => entry.cell.state === "set").length;
-  const stages = buildFlow(workflow, populated);
-  const traces = new Map(
-    asArray<AgentTrace | null | undefined>(workflow?.agent_outputs)
-      .filter(
-        (trace): trace is AgentTrace =>
-          isValidTrace(trace) && trace.agent !== "",
-      )
-      .map((trace) => [trace.agent, trace] as const),
-  );
-
-  return (
-    <section className="card workflow-console">
-      <div className="card-header">
-        <div>
-          <h2>Workflow console</h2>
-          <p className="muted small">
-            How this application turns a cost event into a recommendation:
-            business input, run-scoped shared workflow context, five agents,
-            deterministic rules, explanation and audit.{" "}
-            {workflow
-              ? `Current run: ${workflow.workflow_id || "unknown workflow"}.`
-              : "Run a scenario or submit a cost event to fill the console with real outputs."}
-          </p>
-        </div>
-        {workflow ? (
-          <span className="badge neutral">{workflow.status || "UNKNOWN"}</span>
-        ) : null}
-      </div>
-
-      <h3>Execution flow</h3>
-      <ol className="flow">
-        {stages.map((stage, index) => (
-          <li key={stage.title} className={`flow-step ${stage.state}`}>
-            <span className="flow-marker">{index + 1}</span>
-            <div className="flow-body">
-              <div className="flow-title-row">
-                <strong>{stage.title}</strong>
-                <span
-                  className={`badge ${FLOW_BADGE[stage.state].className}`}
-                >
-                  {FLOW_BADGE[stage.state].label}
-                </span>
-              </div>
-              <p className="small muted flow-detail">{stage.detail}</p>
-            </div>
-          </li>
-        ))}
-      </ol>
-
-      <h3>Run-scoped shared workflow context</h3>
-      <p className="muted small">
-        The Context Builder initializes one run-scoped shared workflow context
-        for each run. The orchestrator passes the required inputs and the
-        active FinOps policy to each domain agent. Domain agents return
-        structured outputs, and the orchestrator records those outputs in the
-        context. The FinOps Decision Agent receives the WorkflowContext
-        directly and evaluates the available agent outputs. This is run-scoped
-        shared workflow context, not permanent memory: the MVP keeps it in
-        memory and it is lost when the API restarts.
-      </p>
-      <div className="table-scroll">
-        <table className="data-table context-table">
-          <thead>
-            <tr>
-              <th>Context field</th>
-              <th>Produced by</th>
-              <th>Recorded by</th>
-              <th>Value in this run</th>
-            </tr>
-          </thead>
-          <tbody>
-            {cells.map((entry) => (
-              <tr
-                key={entry.field}
-                className={entry.cell.state === "empty" ? "context-empty" : ""}
-              >
-                <td>
-                  <code>{entry.field}</code>
-                </td>
-                <td className="small">{entry.producer}</td>
-                <td className="small">{entry.recorder}</td>
-                <td className="small">{entry.cell.value}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      <h3>Agent execution order and structured outputs</h3>
-      <p className="muted small">
-        Agents run one after another in the order shown. The orchestrator
-        passes the required inputs and the active FinOps policy to each domain
-        agent. Each domain agent returns a structured output, and the
-        orchestrator records it in the run-scoped shared workflow context. The
-        FinOps Decision Agent receives the WorkflowContext directly.
-      </p>
-      <ol className="agent-timeline">
-        {AGENTS.map((agent) => {
-          const trace = traces.get(agent.name);
-          const status =
-            trace && typeof trace.status === "string" && trace.status
-              ? trace.status
-              : "UNKNOWN";
-          const facts =
-            workflow && trace
-              ? reconstructedInputFacts(agent.name, workflow, policy)
-              : [];
-          return (
-            <li key={agent.name} className="agent-step">
-              <div className="agent-head">
-                <span className="trace-step">{trace ? (trace.step ?? "–") : "–"}</span>
-                <strong>{agent.name}</strong>
-                {trace ? (
-                  <span className={`badge trace-${status.toLowerCase()}`}>
-                    {status}
-                  </span>
-                ) : (
-                  <span className="badge trace-skipped">NOT EXECUTED</span>
-                )}
-                {trace &&
-                typeof trace.duration_ms === "number" &&
-                Number.isFinite(trace.duration_ms) ? (
-                  <span className="muted small">
-                    {trace.duration_ms.toFixed(2)} ms
-                  </span>
-                ) : null}
-              </div>
-              <p className="small agent-responsibility">{agent.responsibility}</p>
-              <p className="small muted agent-io">Input: {agent.inputs}</p>
-              <p className="small muted agent-io">Output: {agent.output}</p>
-              {trace ? (
-                <>
-                  <p className="small muted agent-summary">
-                    {trace.summary || "No summary was recorded."}
-                  </p>
-                  {facts.length > 0 ? (
-                    <>
-                      <span className="field-label">
-                        Relevant input reconstructed from workflow context
-                      </span>
-                      <ul className="fact-list">
-                        {facts.map((fact) => (
-                          <li key={fact}>{fact}</li>
-                        ))}
-                      </ul>
-                      <p className="small muted">
-                        Contextual details reconstructed from the workflow state
-                        after the run. They are not a record of the exact input
-                        received at execution time.
-                      </p>
-                    </>
-                  ) : null}
-                  {trace.output ? (
-                    <details className="agent-output">
-                      <summary>Structured output (JSON)</summary>
-                      <pre className="json-output">
-                        {JSON.stringify(trace.output, null, 2)}
-                      </pre>
-                    </details>
-                  ) : (
-                    <p className="small muted">
-                      No structured output was recorded.
-                    </p>
-                  )}
-                </>
-              ) : (
-                <p className="small muted">
-                  {workflow
-                    ? "Not executed for this run. The workflow stopped before this agent."
-                    : "Not run yet. Run a scenario or submit a cost event to execute this agent."}
-                </p>
-              )}
-            </li>
-          );
-        })}
-      </ol>
-    </section>
-  );
-}
-</file>
-
 <file path="frontend/src/api.ts">
 import type {
   AnomalyRecord,
@@ -4250,6 +3248,329 @@ export interface FinOpsPolicy {
   max_period_days: number;
   allow_automated_resource_shutdown: boolean;
 }
+</file>
+
+<file path="frontend/tests/workflow-console.test.mjs">
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+
+import { build } from "esbuild";
+
+const root = path.resolve(import.meta.dirname, "..");
+const outdir = await mkdtemp(path.join(tmpdir(), "aa014-console-test-"));
+const outfile = path.join(outdir, "render.cjs");
+
+// Bundle the console with the already installed esbuild and react-dom/server.
+// No new test dependency is needed.
+await build({
+  stdin: {
+    contents: `
+      import React from "react";
+      import { renderToStaticMarkup } from "react-dom/server";
+      import { WorkflowConsole } from "./src/components/WorkflowConsole.tsx";
+
+      export function render(workflow, policy) {
+        return renderToStaticMarkup(
+          React.createElement(WorkflowConsole, { workflow, policy }),
+        );
+      }
+    `,
+    resolveDir: root,
+    loader: "tsx",
+  },
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  jsx: "automatic",
+  outfile,
+  logLevel: "silent",
+});
+
+const { render } = createRequire(import.meta.url)(outfile);
+
+after(async () => {
+  await rm(outdir, { recursive: true, force: true });
+});
+
+const policy = {
+  required_tags: ["environment", "team", "cost_center"],
+  medium_variance_percent: 20,
+  high_variance_percent: 50,
+  max_period_days: 31,
+  allow_automated_resource_shutdown: false,
+};
+
+const costEvent = {
+  resource_id: "res-test-1",
+  resource_name: "test-vm",
+  resource_type: "Compute",
+  subscription_id: null,
+  currency: "USD",
+  cost_period_start: "2026-11-01",
+  cost_period_end: "2026-11-30",
+  baseline_cost: 10000,
+  current_cost: 18000,
+  budget_threshold: 12000,
+  owner: "team-a",
+  tags: { environment: "prod", team: "a", cost_center: "cc1" },
+  planned_change: false,
+  change_reference: null,
+  change_note: null,
+};
+
+const DOMAIN_AGENTS = [
+  "Cost Intake Agent",
+  "Variance Agent",
+  "Ownership & Tagging Agent",
+  "Budget & Change Agent",
+];
+
+function trace(step, agent, status) {
+  return {
+    step,
+    agent,
+    status,
+    summary: `${agent} ${status.toLowerCase()}.`,
+    output: null,
+    started_at: "2026-11-30T10:00:00Z",
+    duration_ms: 1.5,
+  };
+}
+
+function makeWorkflow(overrides = {}) {
+  return {
+    workflow_id: "WF-TEST0001",
+    scenario_id: null,
+    status: "COMPLETED",
+    cost_event: costEvent,
+    validated_event: costEvent,
+    validation_result: {
+      is_valid: true,
+      errors: [],
+      warnings: [],
+      checked_fields: [],
+      period_days: 30,
+    },
+    variance_metrics: null,
+    ownership_status: null,
+    budget_flags: null,
+    change_context: {},
+    agent_outputs: [],
+    final_recommendation: null,
+    explanation: null,
+    audit_reference: null,
+    errors: [],
+    submitted_at: "2026-11-30T10:00:00Z",
+    completed_at: "2026-11-30T10:00:01Z",
+    ...overrides,
+  };
+}
+
+function stageChunk(html, title) {
+  const steps = html.split('<li class="flow-step').slice(1);
+  const step = steps.find((chunk) => chunk.includes(`<strong>${title}</strong>`));
+  assert.ok(step, `stage "${title}" was not rendered`);
+  return step.split("</li>")[0];
+}
+
+function stageStatus(html, title) {
+  const chunk = stageChunk(html, title);
+  const state = chunk.match(/^ ([a-z_]+)"/);
+  const badge = chunk.match(/<span class="badge [^"]+">([^<]+)<\/span>/);
+  assert.ok(state, `stage "${title}" has no state class`);
+  assert.ok(badge, `stage "${title}" has no badge`);
+  return { state: state[1], label: badge[1] };
+}
+
+function agentChunk(html, agentName) {
+  const steps = html.split('<li class="agent-step').slice(1);
+  const escapedName = agentName.replace(/&/g, "&amp;");
+  const step = steps.find((chunk) =>
+    chunk.includes(`<strong>${escapedName}</strong>`),
+  );
+  assert.ok(step, `agent "${agentName}" was not rendered`);
+  return step.split("</li>")[0];
+}
+
+function agentBadge(html, agentName) {
+  const chunk = agentChunk(html, agentName);
+  const badge = chunk.match(/<span class="badge [^"]+">([^<]+)<\/span>/);
+  assert.ok(badge, `agent "${agentName}" has no status badge`);
+  return badge[1];
+}
+
+test("successful execution shows Domain agents as COMPLETED in order", () => {
+  const html = render(
+    makeWorkflow({
+      agent_outputs: [
+        trace(1, "Cost Intake Agent", "COMPLETED"),
+        trace(2, "Variance Agent", "COMPLETED"),
+        trace(3, "Ownership & Tagging Agent", "COMPLETED"),
+        trace(4, "Budget & Change Agent", "COMPLETED"),
+        trace(5, "FinOps Decision Agent", "COMPLETED"),
+      ],
+    }),
+    policy,
+  );
+
+  const domain = stageStatus(html, "Domain agents");
+  assert.equal(domain.label, "COMPLETED");
+  assert.equal(domain.state, "completed");
+  assert.match(
+    stageChunk(html, "Domain agents"),
+    /4 of 4 domain agents completed in order: Cost Intake Agent → Variance Agent → Ownership &amp; Tagging Agent → Budget &amp; Change Agent/,
+  );
+  for (const agent of DOMAIN_AGENTS) {
+    assert.equal(agentBadge(html, agent), "COMPLETED");
+  }
+});
+
+test("invalid input shows Domain agents as NOT EXECUTED", () => {
+  const html = render(
+    makeWorkflow({
+      status: "INVALID_INPUT",
+      validated_event: null,
+      validation_result: {
+        is_valid: false,
+        errors: ["baseline_cost must be greater than zero."],
+        warnings: [],
+        checked_fields: [],
+        period_days: 30,
+      },
+      agent_outputs: [
+        trace(1, "Cost Intake Agent", "COMPLETED"),
+        trace(2, "FinOps Decision Agent", "COMPLETED"),
+      ],
+    }),
+    policy,
+  );
+
+  const domain = stageStatus(html, "Domain agents");
+  assert.equal(domain.label, "NOT EXECUTED");
+  assert.equal(domain.state, "not_executed");
+  assert.match(
+    stageChunk(html, "Domain agents"),
+    /Input validation failed, so domain-agent analysis did not run/,
+  );
+  assert.equal(agentBadge(html, "Variance Agent"), "NOT EXECUTED");
+  assert.equal(agentBadge(html, "Ownership & Tagging Agent"), "NOT EXECUTED");
+  assert.equal(agentBadge(html, "Budget & Change Agent"), "NOT EXECUTED");
+  assert.equal(agentBadge(html, "Cost Intake Agent"), "COMPLETED");
+});
+
+test("partial domain-agent failure shows PARTIALLY COMPLETED", () => {
+  const html = render(
+    makeWorkflow({
+      status: "FAILED",
+      agent_outputs: [
+        trace(1, "Cost Intake Agent", "COMPLETED"),
+        trace(2, "Variance Agent", "FAILED"),
+        trace(3, "Ownership & Tagging Agent", "COMPLETED"),
+        trace(4, "Budget & Change Agent", "COMPLETED"),
+        trace(5, "FinOps Decision Agent", "COMPLETED"),
+      ],
+    }),
+    policy,
+  );
+
+  const domain = stageStatus(html, "Domain agents");
+  assert.equal(domain.label, "PARTIALLY COMPLETED");
+  assert.equal(domain.state, "partially_completed");
+  assert.match(
+    stageChunk(html, "Domain agents"),
+    /3 of 4 domain agents completed and 1 failed/,
+  );
+  assert.match(
+    stageChunk(html, "Domain agents"),
+    /Cost Intake Agent \(COMPLETED\) → Variance Agent \(FAILED\)/,
+  );
+  assert.equal(agentBadge(html, "Variance Agent"), "FAILED");
+  assert.equal(agentBadge(html, "Ownership & Tagging Agent"), "COMPLETED");
+});
+
+test("total domain-agent failure shows FAILED", () => {
+  const html = render(
+    makeWorkflow({
+      status: "FAILED",
+      agent_outputs: [
+        trace(1, "Cost Intake Agent", "FAILED"),
+        trace(2, "Variance Agent", "FAILED"),
+        trace(3, "Ownership & Tagging Agent", "FAILED"),
+        trace(4, "Budget & Change Agent", "FAILED"),
+        trace(5, "FinOps Decision Agent", "COMPLETED"),
+      ],
+    }),
+    policy,
+  );
+
+  const domain = stageStatus(html, "Domain agents");
+  assert.equal(domain.label, "FAILED");
+  assert.equal(domain.state, "failed");
+  assert.match(
+    stageChunk(html, "Domain agents"),
+    /No domain agent completed; 4 failed/,
+  );
+  for (const agent of DOMAIN_AGENTS) {
+    assert.equal(agentBadge(html, agent), "FAILED");
+  }
+});
+
+test("failed intake without completed domain agent shows FAILED, not NOT EXECUTED", () => {
+  const html = render(
+    makeWorkflow({
+      status: "INVALID_INPUT",
+      validated_event: null,
+      validation_result: null,
+      agent_outputs: [
+        trace(1, "Cost Intake Agent", "FAILED"),
+        trace(2, "FinOps Decision Agent", "COMPLETED"),
+      ],
+    }),
+    policy,
+  );
+
+  const domain = stageStatus(html, "Domain agents");
+  assert.equal(domain.label, "FAILED");
+  assert.equal(domain.state, "failed");
+});
+
+test("no workflow shows Domain agents as IDLE", () => {
+  const html = render(null, policy);
+  const domain = stageStatus(html, "Domain agents");
+  assert.equal(domain.label, "IDLE");
+  assert.equal(domain.state, "idle");
+  assert.match(html, /Context Builder initializes one run-scoped shared workflow context/);
+});
+
+test("console labels reconstructed input accurately and separates producers from recorders", () => {
+  const html = render(
+    makeWorkflow({
+      agent_outputs: [
+        trace(1, "Cost Intake Agent", "COMPLETED"),
+        trace(2, "Variance Agent", "COMPLETED"),
+        trace(3, "Ownership & Tagging Agent", "COMPLETED"),
+        trace(4, "Budget & Change Agent", "COMPLETED"),
+        trace(5, "FinOps Decision Agent", "COMPLETED"),
+      ],
+    }),
+    policy,
+  );
+
+  assert.match(html, /Relevant input reconstructed from workflow context/);
+  assert.match(html, /not a record of the exact input received at execution time/);
+  assert.doesNotMatch(html, /Input used/);
+  assert.match(html, /<th>Produced by<\/th>/);
+  assert.match(html, /<th>Recorded by<\/th>/);
+  assert.match(html, /Domain agents return structured outputs/);
+  assert.match(html, /FinOps Decision Agent receives the WorkflowContext directly/);
+  assert.doesNotMatch(html, /Every agent reads from it/);
+  assert.doesNotMatch(html, /Reads from context/);
+  assert.doesNotMatch(html, /Writes to context/);
+});
 </file>
 
 <file path="frontend/index.html">
@@ -5873,6 +5194,79 @@ export function AuditTrail({ records, selectedAuditId, onSelect }: Props) {
 }
 </file>
 
+<file path="frontend/src/components/CostTrend.tsx">
+import type { MonthlySpend } from "../types";
+import { formatMoney } from "./ui";
+
+interface Props {
+  history: MonthlySpend[];
+  currentLabel: string;
+  currentCost: number;
+  baselineCost: number;
+  currency: string;
+}
+
+export function CostTrend({
+  history,
+  currentLabel,
+  currentCost,
+  baselineCost,
+  currency,
+}: Props) {
+  const points = [
+    ...history.map((item) => ({ label: item.month, cost: item.cost, current: false })),
+    { label: currentLabel, cost: currentCost, current: true },
+  ];
+  const max = Math.max(...points.map((point) => point.cost), baselineCost, 1);
+  const baselinePercent = Math.min(
+    Math.max((baselineCost / max) * 100, 0),
+    100,
+  );
+
+  return (
+    <div className="trend">
+      <div className="trend-plot">
+        <div
+          className="trend-baseline"
+          style={{ bottom: `${baselinePercent}%` }}
+        >
+          <span>Baseline {formatMoney(baselineCost, currency)}</span>
+        </div>
+        <div className="trend-bars">
+          {points.map((point) => (
+            <div
+              className="trend-column"
+              key={`${point.label}-${point.current}`}
+            >
+              <div
+                className={`trend-bar ${point.current ? "current" : ""}`}
+                style={{ height: `${Math.max((point.cost / max) * 100, 2)}%` }}
+                title={`${point.label}: ${formatMoney(point.cost, currency)}`}
+              >
+                <span className="trend-value">
+                  {formatMoney(point.cost, currency)}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="trend-labels">
+        {points.map((point) => (
+          <div
+            className="trend-label"
+            key={`${point.label}-${point.current}`}
+          >
+            {point.label}
+            {point.current ? " (current)" : ""}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+</file>
+
 <file path="frontend/src/components/OwnershipPanel.tsx">
 import type { CostEvent, FinOpsPolicy, OwnershipOutput } from "../types";
 
@@ -6208,6 +5602,822 @@ export function ReviewResult({ workflow, onSelectAudit, children }: Props) {
 }
 </file>
 
+<file path="frontend/src/components/WorkflowConsole.tsx">
+import type {
+  AgentTrace,
+  FinOpsPolicy,
+  WorkflowContext,
+} from "../types";
+import { formatDateTime, formatMoney, formatSignedPercent } from "./ui";
+
+interface AgentInfo {
+  name: string;
+  responsibility: string;
+  inputs: string;
+  output: string;
+}
+
+// Names match the AGENT_NAME constants in backend/app/agents/*.
+const AGENTS: AgentInfo[] = [
+  {
+    name: "Cost Intake Agent",
+    responsibility:
+      "Validates and normalises the cost event: identifiers, cost period, baseline and numeric fields.",
+    inputs:
+      "cost_event and the active FinOps policy, passed by the orchestrator.",
+    output:
+      "returns validated_event and validation_result; the orchestrator records both in the context.",
+  },
+  {
+    name: "Variance Agent",
+    responsibility:
+      "Calculates the absolute and percentage variance and assigns the severity band from the active policy.",
+    inputs:
+      "validated_event and the active FinOps policy, passed by the orchestrator.",
+    output:
+      "returns variance_metrics; the orchestrator records it in the context.",
+  },
+  {
+    name: "Ownership & Tagging Agent",
+    responsibility:
+      "Checks that the resource has a recorded owner and every required cost-allocation tag.",
+    inputs:
+      "validated_event and the active FinOps policy, passed by the orchestrator.",
+    output:
+      "returns ownership_status; the orchestrator records it in the context.",
+  },
+  {
+    name: "Budget & Change Agent",
+    responsibility:
+      "Compares current spend with the budget threshold and produces the known planned-change context.",
+    inputs:
+      "validated_event and the active FinOps policy, passed by the orchestrator.",
+    output:
+      "returns budget_flags and change_context; the orchestrator records both in the context.",
+  },
+  {
+    name: "FinOps Decision Agent",
+    responsibility:
+      "Evaluates every deterministic rule independently and keeps all applicable actions with evidence, priority and score.",
+    inputs:
+      "the WorkflowContext directly, plus the active FinOps policy. It evaluates the available agent outputs in the context.",
+    output:
+      "returns final_recommendation; the orchestrator records it in the context.",
+  },
+];
+
+const DECISION_AGENT_NAME = "FinOps Decision Agent";
+
+// The four domain agents. The FinOps Decision Agent is not counted in the
+// Domain Agents stage status.
+const DOMAIN_AGENT_NAMES: string[] = AGENTS.filter(
+  (agent) => agent.name !== DECISION_AGENT_NAME,
+).map((agent) => agent.name);
+
+// One entry per field of WorkflowContext (backend/app/models/workflow_context.py).
+// The producer creates the value; the recorder stores it in the context.
+const CONTEXT_FIELDS: {
+  field: string;
+  producer: string;
+  recorder: string;
+}[] = [
+  { field: "workflow_id", producer: "Context Builder", recorder: "Context Builder" },
+  { field: "scenario_id", producer: "Context Builder", recorder: "Context Builder" },
+  { field: "status", producer: "Orchestrator", recorder: "Orchestrator" },
+  { field: "cost_event", producer: "Business input", recorder: "Context Builder" },
+  { field: "validated_event", producer: "Cost Intake Agent", recorder: "Orchestrator" },
+  { field: "validation_result", producer: "Cost Intake Agent", recorder: "Orchestrator" },
+  { field: "variance_metrics", producer: "Variance Agent", recorder: "Orchestrator" },
+  {
+    field: "ownership_status",
+    producer: "Ownership & Tagging Agent",
+    recorder: "Orchestrator",
+  },
+  { field: "budget_flags", producer: "Budget & Change Agent", recorder: "Orchestrator" },
+  { field: "change_context", producer: "Budget & Change Agent", recorder: "Orchestrator" },
+  {
+    field: "agent_outputs",
+    producer: "Orchestrator (execution trace)",
+    recorder: "Orchestrator",
+  },
+  {
+    field: "final_recommendation",
+    producer: "FinOps Decision Agent",
+    recorder: "Orchestrator",
+  },
+  { field: "explanation", producer: "Explanation service", recorder: "Orchestrator" },
+  { field: "audit_reference", producer: "Audit service", recorder: "Orchestrator" },
+  { field: "errors", producer: "Orchestrator", recorder: "Orchestrator" },
+  { field: "submitted_at", producer: "Context Builder", recorder: "Context Builder" },
+  { field: "completed_at", producer: "Orchestrator", recorder: "Orchestrator" },
+];
+
+interface ContextCell {
+  state: "set" | "empty";
+  value: string;
+}
+
+function setValue(value: string): ContextCell {
+  return { state: "set", value };
+}
+
+function emptyValue(value: string): ContextCell {
+  return { state: "empty", value };
+}
+
+function asArray<T>(value: T[] | null | undefined): T[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function safeMoney(value: unknown, currency: string): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? formatMoney(value, currency)
+    : "—";
+}
+
+function safePercent(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? formatSignedPercent(value)
+    : "—";
+}
+
+function safeDateTime(value: unknown): string {
+  return typeof value === "string" && !Number.isNaN(Date.parse(value))
+    ? formatDateTime(value)
+    : "—";
+}
+
+function contextCell(field: string, workflow: WorkflowContext): ContextCell {
+  const costEvent = workflow.cost_event;
+  const currency = costEvent?.currency ?? "";
+  switch (field) {
+    case "workflow_id":
+      return setValue(workflow.workflow_id || "not set");
+    case "scenario_id":
+      return workflow.scenario_id
+        ? setValue(workflow.scenario_id)
+        : emptyValue("not a seeded scenario");
+    case "status":
+      return setValue(workflow.status || "unknown");
+    case "cost_event": {
+      if (!costEvent) {
+        return emptyValue("not set");
+      }
+      return setValue(
+        `${costEvent.resource_name ?? "unknown resource"} (${costEvent.resource_id ?? "no id"}) · ${costEvent.cost_period_start ?? "—"} to ${costEvent.cost_period_end ?? "—"}`,
+      );
+    }
+    case "validated_event":
+      return workflow.validated_event
+        ? setValue("normalised copy of the cost event")
+        : emptyValue("not set");
+    case "validation_result": {
+      const validation = workflow.validation_result;
+      if (!validation) {
+        return emptyValue("not set");
+      }
+      return setValue(
+        validation.is_valid
+          ? `valid · ${validation.period_days ?? "—"}-day cost period`
+          : `rejected · ${asArray(validation.errors).length} validation error(s)`,
+      );
+    }
+    case "variance_metrics": {
+      const variance = workflow.variance_metrics;
+      return variance
+        ? setValue(
+            `${variance.direction ?? "UNKNOWN"} ${safePercent(variance.percentage_variance)} · severity ${variance.severity ?? "UNKNOWN"}`,
+          )
+        : emptyValue("not set");
+    }
+    case "ownership_status": {
+      const ownership = workflow.ownership_status;
+      if (!ownership) {
+        return emptyValue("not set");
+      }
+      return setValue(
+        ownership.is_compliant
+          ? "owner found · all required tags present"
+          : `gaps: ${asArray(ownership.missing_metadata).join(", ") || "unknown"}`,
+      );
+    }
+    case "budget_flags": {
+      const budget = workflow.budget_flags;
+      if (!budget) {
+        return emptyValue("not set");
+      }
+      const utilisation =
+        typeof budget.budget_utilisation_percent === "number" &&
+        Number.isFinite(budget.budget_utilisation_percent)
+          ? `${budget.budget_utilisation_percent.toFixed(2)}% utilisation`
+          : "utilisation not set";
+      return setValue(
+        `${budget.budget_breached ? `breached by ${safeMoney(budget.budget_excess, currency)}` : "within budget"} · ${utilisation}`,
+      );
+    }
+    case "change_context": {
+      const count = Object.keys(workflow.change_context ?? {}).length;
+      return count > 0
+        ? setValue(`${count} fields recorded`)
+        : emptyValue("not set");
+    }
+    case "agent_outputs": {
+      const outputs = asArray(workflow.agent_outputs).filter(
+        (trace) => trace?.agent !== undefined,
+      );
+      return outputs.length > 0
+        ? setValue(
+            `${outputs.length} trace(s): ${outputs.map((trace) => trace.agent ?? "unknown agent").join(" → ")}`,
+          )
+        : emptyValue("not started");
+    }
+    case "final_recommendation": {
+      const decision = workflow.final_recommendation;
+      if (!decision) {
+        return emptyValue("not set");
+      }
+      const actions = asArray(decision.actions);
+      return setValue(
+        `${actions.join(", ") || "no action"} · ${decision.decision_status ?? "unknown"} · priority ${decision.priority ?? "—"} · score ${decision.score ?? "—"}`,
+      );
+    }
+    case "explanation":
+      return workflow.explanation?.headline
+        ? setValue(workflow.explanation.headline)
+        : emptyValue("not set");
+    case "audit_reference":
+      return workflow.audit_reference
+        ? setValue(workflow.audit_reference)
+        : emptyValue("not recorded");
+    case "errors": {
+      const errors = asArray(workflow.errors);
+      return errors.length > 0
+        ? setValue(
+            `${errors.length} error(s): ${errors.join(" | ")}`,
+          )
+        : emptyValue("none");
+    }
+    case "submitted_at":
+      return setValue(safeDateTime(workflow.submitted_at));
+    case "completed_at":
+      return workflow.completed_at
+        ? setValue(safeDateTime(workflow.completed_at))
+        : emptyValue("not set");
+    default:
+      return emptyValue("—");
+  }
+}
+
+// Reconstructs contextual details from the final workflow context. These are
+// not a record of the exact input received by the agent at execution time.
+function reconstructedInputFacts(
+  agentName: string,
+  workflow: WorkflowContext,
+  policy: FinOpsPolicy | null,
+): string[] {
+  const event = workflow.validated_event ?? workflow.cost_event;
+  const currency = workflow.cost_event?.currency ?? "";
+  if (!event) {
+    return ["No cost event is available in the workflow context."];
+  }
+  switch (agentName) {
+    case "Cost Intake Agent": {
+      const input = workflow.cost_event;
+      if (!input) {
+        return ["cost_event is missing from the workflow context."];
+      }
+      return [
+        `cost_event.resource_id: ${input.resource_id ?? "missing"} (${input.resource_type ?? "unknown type"})`,
+        `cost_event period: ${input.cost_period_start ?? "—"} to ${input.cost_period_end ?? "—"}`,
+        `cost_event.baseline_cost: ${safeMoney(input.baseline_cost, currency)}`,
+        `cost_event.current_cost: ${safeMoney(input.current_cost, currency)}`,
+        `cost_event.budget_threshold: ${safeMoney(input.budget_threshold, currency)}`,
+        `cost_event.planned_change: ${input.planned_change ? "yes" : "no"}${
+          input.change_reference ? ` (${input.change_reference})` : ""
+        }`,
+        `cost_event.owner: ${input.owner ?? "missing"}; tags present: ${Object.keys(input.tags ?? {}).length}`,
+      ];
+    }
+    case "Variance Agent": {
+      const bands = workflow.variance_metrics?.thresholds;
+      const medium =
+        bands?.medium_variance_percent ?? policy?.medium_variance_percent;
+      const high = bands?.high_variance_percent ?? policy?.high_variance_percent;
+      return [
+        `validated_event.baseline_cost: ${safeMoney(event.baseline_cost, currency)}`,
+        `validated_event.current_cost: ${safeMoney(event.current_cost, currency)}`,
+        `policy bands: MEDIUM ≥ ${medium ?? "—"}%, HIGH ≥ ${high ?? "—"}%`,
+      ];
+    }
+    case "Ownership & Tagging Agent": {
+      const required =
+        workflow.ownership_status?.required_tags ?? policy?.required_tags ?? [];
+      const tags = Object.entries(event.tags ?? {});
+      return [
+        `validated_event.owner: ${event.owner ?? "missing"}`,
+        `validated_event.tags: ${
+          tags.length === 0
+            ? "none"
+            : tags.map(([key, value]) => `${key}=${value}`).join(", ")
+        }`,
+        `policy required_tags: ${asArray(required).join(", ") || "none"}`,
+      ];
+    }
+    case "Budget & Change Agent":
+      return [
+        `validated_event.current_cost: ${safeMoney(event.current_cost, currency)}`,
+        `validated_event.budget_threshold: ${safeMoney(event.budget_threshold, currency)}`,
+        `validated_event.planned_change: ${event.planned_change ? "yes" : "no"}; change_reference: ${event.change_reference ?? "none"}`,
+      ];
+    case "FinOps Decision Agent": {
+      const validation = workflow.validation_result;
+      const variance = workflow.variance_metrics;
+      const ownership = workflow.ownership_status;
+      const budget = workflow.budget_flags;
+      const facts: string[] = [
+        `validation_result: ${
+          validation ? (validation.is_valid ? "valid" : "rejected") : "missing"
+        }`,
+      ];
+      if (variance) {
+        facts.push(
+          `variance_metrics: ${variance.direction ?? "UNKNOWN"} ${safePercent(variance.percentage_variance)} · ${variance.severity ?? "UNKNOWN"}`,
+        );
+      }
+      if (ownership) {
+        facts.push(
+          `ownership_status: ${
+            ownership.is_compliant
+              ? "compliant"
+              : `gaps (${asArray(ownership.missing_metadata).join(", ") || "unknown"})`
+          }`,
+        );
+      }
+      if (budget) {
+        facts.push(
+          `budget_flags: ${
+            budget.budget_breached
+              ? `breached by ${safeMoney(budget.budget_excess, currency)}`
+              : "within budget"
+          }; planned change: ${budget.planned_change ? "yes" : "no"}`,
+        );
+      }
+      return facts;
+    }
+    default:
+      return [];
+  }
+}
+
+type FlowState =
+  | "completed"
+  | "partially_completed"
+  | "failed"
+  | "not_executed"
+  | "idle";
+
+interface FlowStage {
+  title: string;
+  detail: string;
+  state: FlowState;
+}
+
+const FLOW_BADGE: Record<FlowState, { label: string; className: string }> = {
+  completed: { label: "COMPLETED", className: "tag-ok" },
+  partially_completed: {
+    label: "PARTIALLY COMPLETED",
+    className: "severity-medium",
+  },
+  failed: { label: "FAILED", className: "trace-failed" },
+  not_executed: { label: "NOT EXECUTED", className: "trace-skipped" },
+  idle: { label: "IDLE", className: "neutral" },
+};
+
+function isValidTrace(trace: AgentTrace | null | undefined): trace is AgentTrace {
+  return (
+    typeof trace?.agent === "string" &&
+    trace.agent !== "" &&
+    typeof trace.status === "string"
+  );
+}
+
+function domainStageState(
+  workflow: WorkflowContext,
+  domainTraces: AgentTrace[],
+): FlowState {
+  const completed = domainTraces.filter(
+    (trace) => trace.status === "COMPLETED",
+  ).length;
+  const failed = domainTraces.filter(
+    (trace) => trace.status === "FAILED",
+  ).length;
+
+  // A failed intake with no completed domain agent is a total failure, even
+  // when the workflow status is INVALID_INPUT.
+  if (failed > 0 && completed === 0) {
+    return "failed";
+  }
+  if (
+    workflow.status === "INVALID_INPUT" ||
+    workflow.validation_result?.is_valid === false
+  ) {
+    return "not_executed";
+  }
+  if (completed === DOMAIN_AGENT_NAMES.length && failed === 0) {
+    return "completed";
+  }
+  if (completed > 0) {
+    return "partially_completed";
+  }
+  if (failed > 0) {
+    return "failed";
+  }
+  return "not_executed";
+}
+
+function buildFlow(
+  workflow: WorkflowContext | null,
+  populatedContextFields: number,
+): FlowStage[] {
+  if (!workflow) {
+    return [
+      {
+        title: "Business input",
+        detail:
+          "Select a seeded anomaly and press “Run anomaly review”, or submit a cost event below.",
+        state: "idle",
+      },
+      {
+        title: "Context builder",
+        detail:
+          "The Context Builder initializes one run-scoped shared workflow context with a new workflow ID.",
+        state: "idle",
+      },
+      {
+        title: "Run-scoped shared workflow context",
+        detail: `Holds the input, agent outputs, decision, explanation and audit reference for this run only (${CONTEXT_FIELDS.length} fields, not permanent memory). The orchestrator records the agent outputs in it.`,
+        state: "idle",
+      },
+      {
+        title: "Domain agents",
+        detail:
+          "Cost Intake → Variance → Ownership & Tagging → Budget & Change. The orchestrator runs them in this order, passes the required inputs and policy, and records their outputs in the context.",
+        state: "idle",
+      },
+      {
+        title: "Rules, scoring and evidence",
+        detail:
+          "The FinOps Decision Agent receives the WorkflowContext directly and evaluates every rule independently. No rule suppresses another.",
+        state: "idle",
+      },
+      {
+        title: "Decision / recommendation",
+        detail:
+          "The FinOps Decision Agent returns all applicable actions with priority, score and evidence.",
+        state: "idle",
+      },
+      {
+        title: "Explanation",
+        detail:
+          "Built from the workflow context only. It never adds evidence that the agents did not produce.",
+        state: "idle",
+      },
+      {
+        title: "Audit",
+        detail:
+          "An in-memory audit record stores the input, agent sequence, outputs, rules and final actions.",
+        state: "idle",
+      },
+    ];
+  }
+
+  const decision = workflow.final_recommendation;
+  const traces = asArray<AgentTrace | null | undefined>(workflow.agent_outputs);
+  const domainTraces = traces.filter(
+    (trace): trace is AgentTrace =>
+      isValidTrace(trace) && DOMAIN_AGENT_NAMES.includes(trace.agent),
+  );
+  const decisionTrace = traces.find(
+    (trace) => trace?.agent === DECISION_AGENT_NAME,
+  );
+  const decisionFailed = decisionTrace?.status === "FAILED";
+
+  const completedDomain = domainTraces.filter(
+    (trace) => trace.status === "COMPLETED",
+  ).length;
+  const failedDomain = domainTraces.filter(
+    (trace) => trace.status === "FAILED",
+  ).length;
+  const domainState = domainStageState(workflow, domainTraces);
+  const recordedOrder = domainTraces
+    .map((trace) => `${trace.agent} (${trace.status})`)
+    .join(" → ");
+  const agentNames = domainTraces
+    .map((trace) => trace.agent)
+    .join(" → ");
+
+  let domainDetail: string;
+  switch (domainState) {
+    case "completed":
+      domainDetail = `${completedDomain} of ${DOMAIN_AGENT_NAMES.length} domain agents completed in order: ${agentNames}.`;
+      break;
+    case "partially_completed":
+      domainDetail = `${completedDomain} of ${DOMAIN_AGENT_NAMES.length} domain agents completed and ${failedDomain} failed. Run order: ${recordedOrder}. Workflow status: ${workflow.status || "unknown"}.`;
+      break;
+    case "failed":
+      domainDetail = `No domain agent completed; ${failedDomain} failed. Run order: ${recordedOrder}. Workflow status: ${workflow.status || "unknown"}.`;
+      break;
+    default:
+      domainDetail =
+        workflow.status === "INVALID_INPUT" ||
+        workflow.validation_result?.is_valid === false
+          ? "Input validation failed, so domain-agent analysis did not run. Workflow status: INVALID_INPUT."
+          : "No domain agent trace is recorded for this run.";
+  }
+
+  const stages: FlowStage[] = [
+    {
+      title: "Business input",
+      detail: `${workflow.scenario_id ?? "Submitted cost event"} · ${workflow.cost_event?.resource_name ?? "unknown resource"} (${workflow.cost_event?.resource_id ?? "no id"})`,
+      state: "completed",
+    },
+    {
+      title: "Context builder",
+      detail: `The Context Builder initialized workflow ${workflow.workflow_id || "unknown workflow"} for this run.`,
+      state: "completed",
+    },
+    {
+      title: "Run-scoped shared workflow context",
+      detail: `${populatedContextFields} of ${CONTEXT_FIELDS.length} context fields populated. The orchestrator records the agent outputs, decision, explanation and audit reference in the context.`,
+      state: "completed",
+    },
+    {
+      title: "Domain agents",
+      detail: domainDetail,
+      state: domainState,
+    },
+  ];
+
+  const ruleEvaluations = asArray(decision?.rule_evaluations);
+  const triggeredRules = asArray(decision?.triggered_rules);
+  const evidence = asArray(decision?.evidence);
+  const actions = asArray(decision?.actions);
+
+  if (decisionFailed) {
+    stages.push({
+      title: "Rules, scoring and evidence",
+      detail: "The FinOps Decision Agent failed; rules were not evaluated.",
+      state: "failed",
+    });
+  } else if (decision && ruleEvaluations.length > 0) {
+    stages.push({
+      title: "Rules, scoring and evidence",
+      detail: `${triggeredRules.length} rule(s) triggered · priority ${decision.priority ?? "—"} · score ${decision.score ?? "—"} · ${evidence.length} evidence item(s). Evaluated by the FinOps Decision Agent.`,
+      state: "completed",
+    });
+  } else if (decision) {
+    stages.push({
+      title: "Rules, scoring and evidence",
+      detail: `Rules were not evaluated (${decision.decision_status ?? "unknown"}). No recommendation is produced from invalid or incomplete input.`,
+      state: "not_executed",
+    });
+  } else {
+    stages.push({
+      title: "Rules, scoring and evidence",
+      detail: "Not run: the FinOps Decision Agent produced no output.",
+      state: "not_executed",
+    });
+  }
+
+  stages.push({
+    title: "Decision / recommendation",
+    detail: decisionFailed
+      ? "The FinOps Decision Agent failed and produced no decision output."
+      : decision
+        ? actions.length > 0
+          ? `${decision.decision_status ?? "UNKNOWN"}: ${actions.join(", ")} from the FinOps Decision Agent.`
+          : `${decision.decision_status ?? "UNKNOWN"}: no action returned by the FinOps Decision Agent.`
+        : "No decision output was produced.",
+    state: decisionFailed
+      ? "failed"
+      : decision && decision.decision_status === "RECOMMENDED"
+        ? "completed"
+        : "not_executed",
+  });
+
+  stages.push({
+    title: "Explanation",
+    detail:
+      workflow.explanation?.headline ??
+      "No explanation headline was recorded for this run.",
+    state: workflow.explanation ? "completed" : "not_executed",
+  });
+
+  stages.push({
+    title: "Audit",
+    detail: workflow.audit_reference
+      ? `Audit record ${workflow.audit_reference} stores the input reference, agent sequence, outputs, rules and final actions.`
+      : "No audit record was written for this run.",
+    state: workflow.audit_reference ? "completed" : "not_executed",
+  });
+
+  return stages;
+}
+
+interface Props {
+  workflow: WorkflowContext | null;
+  policy: FinOpsPolicy | null;
+}
+
+export function WorkflowConsole({ workflow, policy }: Props) {
+  const cells = CONTEXT_FIELDS.map((entry) => ({
+    ...entry,
+    cell: workflow
+      ? contextCell(entry.field, workflow)
+      : emptyValue("not started"),
+  }));
+  const populated = cells.filter((entry) => entry.cell.state === "set").length;
+  const stages = buildFlow(workflow, populated);
+  const traces = new Map(
+    asArray<AgentTrace | null | undefined>(workflow?.agent_outputs)
+      .filter(
+        (trace): trace is AgentTrace =>
+          isValidTrace(trace) && trace.agent !== "",
+      )
+      .map((trace) => [trace.agent, trace] as const),
+  );
+
+  return (
+    <section className="card workflow-console">
+      <div className="card-header">
+        <div>
+          <h2>Workflow console</h2>
+          <p className="muted small">
+            How this application turns a cost event into a recommendation:
+            business input, run-scoped shared workflow context, five agents,
+            deterministic rules, explanation and audit.{" "}
+            {workflow
+              ? `Current run: ${workflow.workflow_id || "unknown workflow"}.`
+              : "Run a scenario or submit a cost event to fill the console with real outputs."}
+          </p>
+        </div>
+        {workflow ? (
+          <span className="badge neutral">{workflow.status || "UNKNOWN"}</span>
+        ) : null}
+      </div>
+
+      <h3>Execution flow</h3>
+      <ol className="flow">
+        {stages.map((stage, index) => (
+          <li key={stage.title} className={`flow-step ${stage.state}`}>
+            <span className="flow-marker">{index + 1}</span>
+            <div className="flow-body">
+              <div className="flow-title-row">
+                <strong>{stage.title}</strong>
+                <span
+                  className={`badge ${FLOW_BADGE[stage.state].className}`}
+                >
+                  {FLOW_BADGE[stage.state].label}
+                </span>
+              </div>
+              <p className="small muted flow-detail">{stage.detail}</p>
+            </div>
+          </li>
+        ))}
+      </ol>
+
+      <h3>Run-scoped shared workflow context</h3>
+      <p className="muted small">
+        The Context Builder initializes one run-scoped shared workflow context
+        for each run. The orchestrator passes the required inputs and the
+        active FinOps policy to each domain agent. Domain agents return
+        structured outputs, and the orchestrator records those outputs in the
+        context. The FinOps Decision Agent receives the WorkflowContext
+        directly and evaluates the available agent outputs. This is run-scoped
+        shared workflow context, not permanent memory: the MVP keeps it in
+        memory and it is lost when the API restarts.
+      </p>
+      <div className="table-scroll">
+        <table className="data-table context-table">
+          <thead>
+            <tr>
+              <th>Context field</th>
+              <th>Produced by</th>
+              <th>Recorded by</th>
+              <th>Value in this run</th>
+            </tr>
+          </thead>
+          <tbody>
+            {cells.map((entry) => (
+              <tr
+                key={entry.field}
+                className={entry.cell.state === "empty" ? "context-empty" : ""}
+              >
+                <td>
+                  <code>{entry.field}</code>
+                </td>
+                <td className="small">{entry.producer}</td>
+                <td className="small">{entry.recorder}</td>
+                <td className="small">{entry.cell.value}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Agent execution order and structured outputs</h3>
+      <p className="muted small">
+        Agents run one after another in the order shown. The orchestrator
+        passes the required inputs and the active FinOps policy to each domain
+        agent. Each domain agent returns a structured output, and the
+        orchestrator records it in the run-scoped shared workflow context. The
+        FinOps Decision Agent receives the WorkflowContext directly.
+      </p>
+      <ol className="agent-timeline">
+        {AGENTS.map((agent) => {
+          const trace = traces.get(agent.name);
+          const status =
+            trace && typeof trace.status === "string" && trace.status
+              ? trace.status
+              : "UNKNOWN";
+          const facts =
+            workflow && trace
+              ? reconstructedInputFacts(agent.name, workflow, policy)
+              : [];
+          return (
+            <li key={agent.name} className="agent-step">
+              <div className="agent-head">
+                <span className="trace-step">{trace ? (trace.step ?? "–") : "–"}</span>
+                <strong>{agent.name}</strong>
+                {trace ? (
+                  <span className={`badge trace-${status.toLowerCase()}`}>
+                    {status}
+                  </span>
+                ) : (
+                  <span className="badge trace-skipped">NOT EXECUTED</span>
+                )}
+                {trace &&
+                typeof trace.duration_ms === "number" &&
+                Number.isFinite(trace.duration_ms) ? (
+                  <span className="muted small">
+                    {trace.duration_ms.toFixed(2)} ms
+                  </span>
+                ) : null}
+              </div>
+              <p className="small agent-responsibility">{agent.responsibility}</p>
+              <p className="small muted agent-io">Input: {agent.inputs}</p>
+              <p className="small muted agent-io">Output: {agent.output}</p>
+              {trace ? (
+                <>
+                  <p className="small muted agent-summary">
+                    {trace.summary || "No summary was recorded."}
+                  </p>
+                  {facts.length > 0 ? (
+                    <>
+                      <span className="field-label">
+                        Relevant input reconstructed from workflow context
+                      </span>
+                      <ul className="fact-list">
+                        {facts.map((fact) => (
+                          <li key={fact}>{fact}</li>
+                        ))}
+                      </ul>
+                      <p className="small muted">
+                        Contextual details reconstructed from the workflow state
+                        after the run. They are not a record of the exact input
+                        received at execution time.
+                      </p>
+                    </>
+                  ) : null}
+                  {trace.output ? (
+                    <details className="agent-output">
+                      <summary>Structured output (JSON)</summary>
+                      <pre className="json-output">
+                        {JSON.stringify(trace.output, null, 2)}
+                      </pre>
+                    </details>
+                  ) : (
+                    <p className="small muted">
+                      No structured output was recorded.
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="small muted">
+                  {workflow
+                    ? "Not executed for this run. The workflow stopped before this agent."
+                    : "Not run yet. Run a scenario or submit a cost event to execute this agent."}
+                </p>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
+}
+</file>
+
 <file path="frontend/src/App.tsx">
 import { useCallback, useEffect, useState } from "react";
 
@@ -6442,6 +6652,105 @@ export default function App() {
     </div>
   );
 }
+</file>
+
+<file path="frontend/vite.config.ts">
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+// Vite runs in Node, so `process.env` is available at config time. Declared
+// here so the config type-checks without @types/node.
+declare const process: { env: Record<string, string | undefined> };
+
+// Default target is the local backend on port 8000. Set AA014_API_TARGET when
+// another service already uses that port.
+const apiTarget = process.env.AA014_API_TARGET ?? "http://127.0.0.1:8000";
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    host: "127.0.0.1",
+    port: 5173,
+    proxy: {
+      "/api": { target: apiTarget, changeOrigin: true },
+      "/health": { target: apiTarget, changeOrigin: true },
+    },
+  },
+});
+</file>
+
+<file path=".gitignore">
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+
+# Local environment files and databases
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+.DS_Store
+</file>
+
+<file path="backend/app/main.py">
+"""AA014 - Cloud Cost Anomaly Review Intelligence (FastAPI application)."""
+
+from __future__ import annotations
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.routes import router
+
+APP_VERSION = "1.2.0"
+
+app = FastAPI(
+    title="AA014 - Cloud Cost Anomaly Review Intelligence",
+    description=(
+        "Deterministic FinOps anomaly review: cost intake, variance, ownership "
+        "and tagging, budget and change checks, then a deterministic decision "
+        "with explanation and audit."
+    ),
+    version=APP_VERSION,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    ],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(router)
+
+
+@app.get("/", tags=["AA014"])
+def root() -> dict:
+    return {
+        "service": "AA014 Cloud Cost Anomaly Review Intelligence",
+        "version": APP_VERSION,
+        "docs": "/docs",
+        "api": "/api",
+    }
+
+
+@app.get("/health", tags=["AA014"])
+def health_check() -> dict:
+    return {"status": "healthy", "service": "aa014", "version": APP_VERSION}
 </file>
 
 <file path="frontend/src/styles.css">
@@ -7335,52 +7644,6 @@ tr.highlight-row {
 }
 </file>
 
-<file path="frontend/vite.config.ts">
-import { defineConfig } from "vite";
-import react from "@vitejs/plugin-react";
-
-// Vite runs in Node, so `process.env` is available at config time. Declared
-// here so the config type-checks without @types/node.
-declare const process: { env: Record<string, string | undefined> };
-
-// Default target is the local backend on port 8000. Set AA014_API_TARGET when
-// another service already uses that port.
-const apiTarget = process.env.AA014_API_TARGET ?? "http://127.0.0.1:8000";
-
-export default defineConfig({
-  plugins: [react()],
-  server: {
-    host: "127.0.0.1",
-    port: 5173,
-    proxy: {
-      "/api": { target: apiTarget, changeOrigin: true },
-      "/health": { target: apiTarget, changeOrigin: true },
-    },
-  },
-});
-</file>
-
-<file path=".gitignore">
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-.pytest_cache/
-
-# Node
-node_modules/
-dist/
-
-# Local environment files and databases
-.env
-.env.*
-!.env.example
-*.db
-*.sqlite
-*.sqlite3
-.DS_Store
-</file>
-
 <file path="README.md">
 # AA014 - Cloud Cost Anomaly Review Intelligence
 
@@ -7463,6 +7726,129 @@ npm test
 
 The tests use the built-in Node test runner with the existing `esbuild` and
 `react-dom` packages. No extra test dependency is added.
+
+## Docker (Phase 1.3)
+
+Run the same application with Docker Compose. The backend and frontend run as
+separate services on a private Compose network.
+
+### Prerequisites
+
+- Docker Desktop (Windows/macOS) or Docker Engine with the Compose plugin (Linux).
+- Ports `8000` and `5173` free on `127.0.0.1`.
+- Internet access on the first build to pull base images and packages.
+
+### Files
+
+| File | Purpose |
+|---|---|
+| `backend/Dockerfile` | Python 3.12 slim image, installs `requirements.txt`, starts `uvicorn app.main:app` on `0.0.0.0:8000` |
+| `backend/.dockerignore` | Excludes `.venv`, caches, tests, `.env` files, logs |
+| `frontend/Dockerfile` | Multi-stage build: Node 22 builds the React app, nginx serves the static bundle |
+| `frontend/nginx.conf` | Serves the app and proxies `/api` and `/health` to the `backend` service |
+| `frontend/.dockerignore` | Excludes `node_modules`, `dist`, tests, `.env` files, logs |
+| `docker-compose.yml` | Defines the `backend` and `frontend` services, ports, environment and restart policy |
+
+### Build and run
+
+```bash
+docker compose build
+docker compose up -d
+```
+
+Or build and start in one step:
+
+```bash
+docker compose up -d --build
+```
+
+Check status and logs:
+
+```bash
+docker compose ps
+docker compose logs -f
+```
+
+### URLs
+
+| Service | URL |
+|---|---|
+| Frontend | http://127.0.0.1:5173 |
+| Backend | http://127.0.0.1:8000 |
+| Backend docs | http://127.0.0.1:8000/docs |
+| Backend health | http://127.0.0.1:8000/health |
+| Health through the frontend proxy | http://127.0.0.1:5173/health |
+
+Health response:
+
+```json
+{"status":"healthy","service":"aa014","version":"1.2.0"}
+```
+
+### How the services communicate
+
+JavaScript in the browser cannot resolve Docker service names. The frontend
+image therefore serves the React production build with nginx and uses nginx as
+a reverse proxy:
+
+- Browser → `http://127.0.0.1:5173/api/...` → nginx → `http://backend:8000/api/...`
+- Browser → `http://127.0.0.1:5173/health` → nginx → `http://backend:8000/health`
+
+The frontend keeps its existing relative `/api` base URL, so no build-time API
+URL is needed. Browser requests to the API are same-origin, so no CORS change
+is needed. The backend CORS list stays unchanged for local non-Docker
+`npm run dev` use. The containers keep the existing API contracts.
+
+### Stop
+
+```bash
+docker compose down
+```
+
+This stops and removes the containers and the Compose network. No volumes are
+used.
+
+### Environment configuration
+
+`docker-compose.yml` passes the existing deterministic policy variables to the
+backend with these defaults:
+
+| Variable | Default |
+|---|---|
+| `AA014_MEDIUM_VARIANCE_PERCENT` | `20` |
+| `AA014_HIGH_VARIANCE_PERCENT` | `50` |
+| `AA014_MAX_PERIOD_DAYS` | `31` |
+| `AA014_REQUIRED_TAGS` | `environment,team,cost_center` |
+
+Override them in the shell (Git Bash) before `docker compose up -d`, or put
+them in a local `.env` file next to `docker-compose.yml` (ignored by Git):
+
+```bash
+AA014_HIGH_VARIANCE_PERCENT=60 docker compose up -d
+```
+
+The active policy is visible at `GET /api/policy`.
+
+### In-memory storage in Docker
+
+Workflow contexts and audit records stay in the memory of the backend
+container process. They are not written to disk. They are lost when the
+backend process restarts, for example after `docker compose restart backend`,
+`docker compose down` or a container crash. There is no persistent storage.
+
+### Troubleshooting
+
+| Problem | Check |
+|---|---|
+| `docker` command not found (Windows) | Start Docker Desktop. If the CLI is still not on PATH, add `<DockerDesktop>\resources\bin` to PATH or open a new terminal. |
+| Docker daemon not running | Start Docker Desktop and wait until it is ready (`docker info`). |
+| Port already in use | Stop the local process on `8000` or `5173`, or change the host port in `docker-compose.yml` (left side of `ports`). |
+| Frontend cannot reach backend | Run `docker compose ps`; both services must be `healthy`. Check `docker compose logs backend` and `curl http://127.0.0.1:8000/health`. |
+| CORS error | Use the frontend URL `http://127.0.0.1:5173`; API calls must go through nginx, not directly to port `8000` from another origin. |
+| Incorrect API URL | The production frontend uses the relative path `/api`; there is no build-time API URL. For non-Docker `npm run dev`, set `AA014_API_TARGET` to the backend URL. |
+| Container exits immediately | Read `docker compose logs <service>` for the error. |
+| Health check fails | Check `/health` on port `8000` and the frontend root on port `5173`; increase the start period only if the host is slow. |
+| Code or dependency changes not visible | Rebuild: `docker compose up -d --build`. |
 
 ## API endpoints
 
@@ -7640,7 +8026,10 @@ failure and total domain-agent failure. Run them with `cd frontend && npm test`.
 ## Project structure
 
 ```text
+docker-compose.yml             local Compose setup (backend + frontend)
 backend/
+  Dockerfile                   Python 3.12 slim image, uvicorn entry point
+  .dockerignore
   app/
     main.py                    FastAPI app, CORS, health
     config.py                  configurable FinOpsPolicy (thresholds, tags)
@@ -7658,6 +8047,9 @@ backend/
   tests/                       96 pytest tests
   requirements.txt
 frontend/
+  Dockerfile                   Node 22 build stage + nginx runtime stage
+  .dockerignore
+  nginx.conf                   static serving + proxy for /api and /health
   src/
     App.tsx                    shell and data loading
     api.ts                     typed API client
@@ -7706,7 +8098,9 @@ decisions are documented in code:
 
 ## Known limitations
 
-- In-memory stores: workflows and audit records are lost on restart.
+- In-memory stores: workflows and audit records are lost on restart. With
+  Docker Compose they live in the backend container memory and are also lost
+  when the container is restarted or recreated. No persistent storage is used.
 - No authentication; single local analyst.
 - Seeded data only; no cloud billing integration.
 - Severity bands and the priority score are configuration and heuristics, not
@@ -7715,59 +8109,6 @@ decisions are documented in code:
   accounting.
 - Future phases (LangGraph routing, controlled LLM summaries) are out of scope
   for Phase 1.1.
-</file>
-
-<file path="backend/app/main.py">
-"""AA014 - Cloud Cost Anomaly Review Intelligence (FastAPI application)."""
-
-from __future__ import annotations
-
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-
-from app.api.routes import router
-
-APP_VERSION = "1.2.0"
-
-app = FastAPI(
-    title="AA014 - Cloud Cost Anomaly Review Intelligence",
-    description=(
-        "Deterministic FinOps anomaly review: cost intake, variance, ownership "
-        "and tagging, budget and change checks, then a deterministic decision "
-        "with explanation and audit."
-    ),
-    version=APP_VERSION,
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:4173",
-        "http://127.0.0.1:4173",
-    ],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-app.include_router(router)
-
-
-@app.get("/", tags=["AA014"])
-def root() -> dict:
-    return {
-        "service": "AA014 Cloud Cost Anomaly Review Intelligence",
-        "version": APP_VERSION,
-        "docs": "/docs",
-        "api": "/api",
-    }
-
-
-@app.get("/health", tags=["AA014"])
-def health_check() -> dict:
-    return {"status": "healthy", "service": "aa014", "version": APP_VERSION}
 </file>
 
 </files>

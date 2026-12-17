@@ -1,0 +1,29 @@
+# Version control and local tooling
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# Python virtual environments and caches
+.venv
+venv
+__pycache__
+*.py[cod]
+*.pyo
+.pytest_cache
+
+# Local environment files and logs (never bake secrets into the image)
+.env
+.env.*
+*.log
+
+# Test files and stray Node artifacts are not needed to run the API
+tests
+pytest.ini
+node_modules
+package-lock.json
+
+# Repomix snapshot is documentation, not runtime code
+repomix-output.xml

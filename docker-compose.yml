@@ -1,0 +1,35 @@
+# AA014 - Cloud Cost Anomaly Review Intelligence (local Docker Compose)
+#
+# Services:
+#   backend  - FastAPI + deterministic five-agent workflow (in-memory stores)
+#   frontend - nginx serving the React production build and proxying /api and
+#              /health to the backend service
+#
+# URLs on the host:
+#   Frontend: http://127.0.0.1:5173
+#   Backend:  http://127.0.0.1:8000
+#   Health:   http://127.0.0.1:8000/health (also http://127.0.0.1:5173/health)
+
+services:
+  backend:
+    build:
+      context: ./backend
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      # Deterministic FinOps policy (defaults match app/config.py).
+      AA014_MEDIUM_VARIANCE_PERCENT: ${AA014_MEDIUM_VARIANCE_PERCENT:-20}
+      AA014_HIGH_VARIANCE_PERCENT: ${AA014_HIGH_VARIANCE_PERCENT:-50}
+      AA014_MAX_PERIOD_DAYS: ${AA014_MAX_PERIOD_DAYS:-31}
+      AA014_REQUIRED_TAGS: ${AA014_REQUIRED_TAGS:-environment,team,cost_center}
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "127.0.0.1:5173:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
