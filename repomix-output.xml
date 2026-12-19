@@ -80,6 +80,7 @@ backend/
     test_audit.py
     test_budget_change.py
     test_context_builder.py
+    test_cors_origins.py
     test_cost_event.py
     test_cost_intake.py
     test_explanation.py
@@ -123,10 +124,39 @@ frontend/
 .gitignore
 docker-compose.yml
 README.md
+render.yaml
 </directory_structure>
 
 <files>
 This section contains the contents of the repository's files.
+
+<file path="render.yaml">
+# AA014 - Render Blueprint for the FastAPI backend.
+# The React/Vite frontend is deployed separately on Vercel and calls this
+# backend over HTTPS. Storage stays in memory; no database is added.
+services:
+  - type: web
+    name: aa014-cloud-cost-intelligence-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      # Comma-separated browser origins allowed to call the API. Set this to
+      # the Vercel frontend origin (prompted when the Blueprint is created).
+      - key: AA014_CORS_ORIGINS
+        sync: false
+      # Deterministic FinOps policy (defaults match app/config.py).
+      - key: AA014_MEDIUM_VARIANCE_PERCENT
+        value: "20"
+      - key: AA014_HIGH_VARIANCE_PERCENT
+        value: "50"
+      - key: AA014_MAX_PERIOD_DAYS
+        value: "31"
+      - key: AA014_REQUIRED_TAGS
+        value: environment,team,cost_center
+</file>
 
 <file path="backend/app/agents/__init__.py">
 
@@ -2860,7 +2890,15 @@ import type {
   WorkflowContext,
 } from "./types";
 
-const BASE = "/api";
+// Backend origin configured at build time (for example on Vercel). When it is
+// empty, requests use the same-origin /api path served by the Vite dev proxy or
+// the nginx proxy in Docker. Trailing slashes are removed from the configured
+// origin, so both "https://host" and "https://host/" work.
+const configuredBase = String(import.meta.env.VITE_API_BASE_URL ?? "")
+  .trim()
+  .replace(/\/+$/, "");
+
+const BASE = configuredBase ? `${configuredBase}/api` : "/api";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${BASE}${path}`, {
@@ -6705,12 +6743,73 @@ dist/
 
 from __future__ import annotations
 
+import os
+from urllib.parse import urlsplit
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router
 
 APP_VERSION = "1.2.0"
+
+# Local development origins (Vite dev server and Vite preview).
+DEFAULT_CORS_ORIGINS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+)
+
+
+def is_valid_origin(origin: str) -> bool:
+    """True only for a plain http(s) origin such as https://app.example.test.
+
+    An origin must have a scheme, a hostname, and an optional port. It must
+    not contain a path, query string, fragment, or credentials.
+    """
+    if not origin or any(ch.isspace() for ch in origin):
+        return False
+    try:
+        parsed = urlsplit(origin)
+        parsed.port  # Raises ValueError for an invalid port.
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if not parsed.netloc or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path or parsed.query or parsed.fragment:
+        return False
+    return True
+
+
+def allowed_origins() -> list[str]:
+    """Local development origins plus valid origins from AA014_CORS_ORIGINS.
+
+    The environment variable holds a comma-separated list of browser origins
+    (for example the Vercel frontend origin). Entries are trimmed, trailing
+    slashes are removed, and invalid entries and wildcards are ignored so the
+    API never allows every origin.
+    """
+    origins = list(DEFAULT_CORS_ORIGINS)
+    raw = os.getenv("AA014_CORS_ORIGINS", "")
+    for entry in raw.split(","):
+        origin = entry.strip().rstrip("/")
+        if origin == "*" or not is_valid_origin(origin):
+            continue
+        if origin not in origins:
+            origins.append(origin)
+    return origins
+
+
+def server_port() -> int:
+    """Listening port from PORT (Render), defaulting to 8000 locally."""
+    raw = os.getenv("PORT", "8000").strip() or "8000"
+    return int(raw)
+
 
 app = FastAPI(
     title="AA014 - Cloud Cost Anomaly Review Intelligence",
@@ -6724,12 +6823,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:4173",
-        "http://127.0.0.1:4173",
-    ],
+    allow_origins=allowed_origins(),
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -6751,6 +6845,12 @@ def root() -> dict:
 @app.get("/health", tags=["AA014"])
 def health_check() -> dict:
     return {"status": "healthy", "service": "aa014", "version": APP_VERSION}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=server_port())
 </file>
 
 <file path="frontend/src/styles.css">
@@ -7648,9 +7748,10 @@ tr.highlight-row {
 # AA014 - Cloud Cost Anomaly Review Intelligence
 
 Deterministic Agentic AI MVP for Cloud FinOps (RealRails Batch 2).
-The project has progressed through three phases: Phase 1.1 (deterministic MVP),
-Phase 1.2 (workflow console) and Phase 1.3 (Docker packaging and local
-validation).
+The project has progressed through four phases: Phase 1.1 (deterministic MVP),
+Phase 1.2 (workflow console), Phase 1.3 (Docker packaging and local
+validation) and Phase 1.4 (cloud deployment preparation for Render and
+Vercel).
 
 A cost snapshot enters the system, five domain agents produce structured
 findings, a deterministic decision engine evaluates every business rule, and
@@ -7674,7 +7775,7 @@ Business input (cost snapshot)
 - Backend: Python 3.11+, FastAPI, Pydantic v2, pytest
 - Frontend: React 18, Vite 5, TypeScript
 - Storage: in-memory workflow and audit stores (MVP only)
-- No LangGraph, no LLM, no RAG, no vector store, no cloud integration
+- No LangGraph, no LLM, no RAG, no vector store, no cloud billing integration
 
 ## Setup
 
@@ -7797,10 +7898,12 @@ a reverse proxy:
 - Browser → `http://127.0.0.1:5173/api/...` → nginx → `http://backend:8000/api/...`
 - Browser → `http://127.0.0.1:5173/health` → nginx → `http://backend:8000/health`
 
-The frontend keeps its existing relative `/api` base URL, so no build-time API
-URL is needed. Browser requests to the API are same-origin, so no CORS change
-is needed. The backend CORS list stays unchanged for local non-Docker
-`npm run dev` use. The containers keep the existing API contracts.
+The Docker frontend build leaves `VITE_API_BASE_URL` empty, so the frontend
+keeps its existing relative `/api` base URL and needs no build-time API URL.
+Browser requests to the API are same-origin, so no CORS entry is needed for
+the Docker frontend. The backend CORS list keeps the local development origins
+for non-Docker `npm run dev` use. The containers keep the existing API
+contracts.
 
 Docker Compose creates a default bridge network for the project. Inside this
 network the frontend reaches the backend by its service name (`backend`, port
@@ -7865,8 +7968,8 @@ backend process restarts, for example after `docker compose restart backend`,
 | Docker daemon not running | Start Docker Desktop and wait until it is ready (`docker info`). |
 | Port already in use | Stop the local process on `8000` or `5173`, or change the host port in `docker-compose.yml` (left side of `ports`). |
 | Frontend cannot reach backend | Run `docker compose ps`; both services must be `healthy`. Check `docker compose logs backend` and `curl http://127.0.0.1:8000/health`. |
-| CORS error | Use the frontend URL `http://127.0.0.1:5173`; API calls must go through nginx, not directly to port `8000` from another origin. |
-| Incorrect API URL | The production frontend uses the relative path `/api`; there is no build-time API URL. For non-Docker `npm run dev`, set `AA014_API_TARGET` to the backend URL. |
+| CORS error | Add the browser origin to `AA014_CORS_ORIGINS` on the backend. In Docker use the frontend URL `http://127.0.0.1:5173` and call the API through nginx, not directly on port `8000` from another origin. |
+| Incorrect API URL | By default the frontend calls the relative path `/api`. Set `VITE_API_BASE_URL` to the backend origin (for example on Vercel), or set `AA014_API_TARGET` to change the Vite dev proxy target. |
 | Container exits immediately | Read `docker compose logs <service>` for the error. |
 | Health check fails | Check `/health` on port `8000` and the frontend root on port `5173`; increase the start period only if the host is slow. |
 | Code or dependency changes not visible | Rebuild: `docker compose up -d --build`. |
@@ -7904,6 +8007,125 @@ Not covered by this validation: custom cost event form submission through the
 browser, other browsers, concurrent requests, and overriding the policy
 environment variables. The `POST /api/workflows` endpoint is covered by the
 backend test suite.
+
+## Cloud deployment (Phase 1.4): Render + Vercel
+
+Phase 1.4 prepares the same AA014 application for two managed services:
+
+- Render runs the FastAPI backend.
+- Vercel serves the React/Vite frontend as a static site.
+
+No business logic, agent order, deterministic rules, scores, priorities,
+explanations, evidence or audit records change. The frontend calls the same
+`/api` paths.
+
+### How the frontend communicates with the backend
+
+- The browser loads the frontend from Vercel over HTTPS.
+- When `VITE_API_BASE_URL` is set at frontend build time, every API request
+  goes to `<VITE_API_BASE_URL>/api/...` on the public Render backend. The value
+  is the backend origin only (no `/api` suffix). Trailing slashes are removed.
+- When `VITE_API_BASE_URL` is empty, every API request uses the relative path
+  `/api/...`. This is the default for local `npm run dev` (Vite proxy) and for
+  Docker (nginx proxy).
+- Calls from the Vercel frontend to the Render backend are cross-origin. Add
+  the Vercel frontend origin to `AA014_CORS_ORIGINS` on Render. The local
+  development origins stay allowed, and wildcard (`*`) entries are ignored.
+- The backend health-check URL is `GET /health` on the Render service.
+
+The steps below prepare the deployment. Creating the cloud services is a
+separate manual step. The placeholders `https://<render-service>.onrender.com`
+and `https://<project>.vercel.app` are examples only; replace them with your
+actual service URLs.
+
+### Render backend
+
+The repository contains `render.yaml` with the Render settings. You can also
+enter the same values in the Render Dashboard.
+
+| Setting | Value |
+|---|---|
+| Service type | Web service |
+| Runtime | Python |
+| Root directory | `backend` |
+| Build command | `pip install -r requirements.txt` |
+| Start command | `uvicorn app.main:app --host 0.0.0.0 --port $PORT` |
+| Health check path | `/health` |
+
+Render sets `PORT` for the web service. The backend binds to `0.0.0.0` and
+reads `PORT` (default `8000` when it is not set).
+
+Environment variables on Render:
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `AA014_CORS_ORIGINS` | Yes for the Vercel frontend | Comma-separated browser origins allowed to call the API. Set it to the Vercel frontend origin, for example `https://<project>.vercel.app`. Separate multiple origins with commas. |
+| `AA014_MEDIUM_VARIANCE_PERCENT` | No (default `20`) | Lower bound of the MEDIUM variance band. |
+| `AA014_HIGH_VARIANCE_PERCENT` | No (default `50`) | Lower bound of the HIGH variance band. |
+| `AA014_MAX_PERIOD_DAYS` | No (default `31`) | Longest accepted cost period. |
+| `AA014_REQUIRED_TAGS` | No (default `environment,team,cost_center`) | Comma-separated required cost-allocation tags. |
+
+`PORT` is provided by Render. Do not set `AA014_CORS_ORIGINS` to `*`; the
+backend ignores wildcard entries and never allows every origin.
+
+Deployment steps:
+
+1. In Render, create a Blueprint from the repository (it reads `render.yaml`),
+   or create a web service and enter the settings in the table above.
+2. When Render prompts for `AA014_CORS_ORIGINS`, you can enter the Vercel
+   origin after the frontend is created. Save the value and let the service
+   restart.
+3. Check the health endpoint on the Render service:
+
+```text
+https://<render-service>.onrender.com/health
+```
+
+The response is the existing health payload:
+
+```json
+{"status":"healthy","service":"aa014","version":"1.2.0"}
+```
+
+### Vercel frontend
+
+Import the repository into Vercel and use these project settings:
+
+| Setting | Value |
+|---|---|
+| Root directory | `frontend` |
+| Framework preset | Vite |
+| Build command | `npm run build` |
+| Output directory | `dist` |
+
+The Vercel project needs one environment variable:
+
+| Variable | Value | Purpose |
+|---|---|---|
+| `VITE_API_BASE_URL` | `https://<render-service>.onrender.com` | Public Render backend origin used by all API requests. Do not add `/api`; trailing slashes are removed. |
+
+Vite reads `VITE_API_BASE_URL` at build time. Set it before the first deploy,
+and redeploy after changing it. No `vercel.json` is needed; the Vite preset and
+project settings are sufficient. The application is a single page with no
+client-side routes, so no rewrite rules are needed.
+
+Suggested order:
+
+1. Deploy the Render backend and copy its service URL.
+2. Deploy the Vercel frontend with `VITE_API_BASE_URL` set to that Render
+   origin.
+3. Copy the Vercel production origin and set `AA014_CORS_ORIGINS` on Render.
+   Add other origins (for example Vercel preview origins) with commas.
+4. Open the Vercel URL and confirm that the status shows "API connected".
+
+### In-memory storage in the cloud
+
+Workflow contexts and audit records stay in the memory of the Render backend
+instance. They are not written to a database or disk. They are lost when the
+instance restarts, redeploys or spins down, and they are not shared between
+instances. The Vercel frontend is static and has no data storage.
+
+The local development setup and the Docker Compose setup above stay unchanged.
 
 ## API endpoints
 
@@ -8082,11 +8304,12 @@ failure and total domain-agent failure. Run them with `cd frontend && npm test`.
 
 ```text
 docker-compose.yml             local Compose setup (backend + frontend)
+render.yaml                    Render Blueprint for the backend
 backend/
   Dockerfile                   Python 3.12 slim image, uvicorn entry point
   .dockerignore
   app/
-    main.py                    FastAPI app, CORS, health
+    main.py                    FastAPI app, configurable CORS, health, PORT
     config.py                  configurable FinOpsPolicy (thresholds, tags)
     api/routes.py              HTTP endpoints
     agents/                    five domain agents
@@ -8107,7 +8330,7 @@ frontend/
   nginx.conf                   static serving + proxy for /api and /health
   src/
     App.tsx                    shell and data loading
-    api.ts                     typed API client
+    api.ts                     typed API client, optional VITE_API_BASE_URL
     types.ts                   shared types
     components/                anomaly list, detail, trend, ownership, budget,
                                review result, workflow console, event form,
@@ -8118,12 +8341,29 @@ frontend/
 
 ## Configuration
 
-Environment variables (read at process start):
+Backend environment variables:
 
+- `PORT` (default `8000`): listening port used when the backend starts with
+  `python -m app.main`. Render provides this variable. The Docker image still
+  listens on `8000`.
+- `AA014_CORS_ORIGINS` (default empty): comma-separated extra browser origins
+  allowed to call the API, for example the Vercel frontend origin. Entries are
+  trimmed, trailing slashes are removed and wildcard (`*`) entries are ignored.
+  The local development origins (`http://localhost:5173`,
+  `http://127.0.0.1:5173`, `http://localhost:4173`,
+  `http://127.0.0.1:4173`) are always allowed.
 - `AA014_MEDIUM_VARIANCE_PERCENT` (default `20`)
 - `AA014_HIGH_VARIANCE_PERCENT` (default `50`)
 - `AA014_MAX_PERIOD_DAYS` (default `31`)
 - `AA014_REQUIRED_TAGS` (default `environment,team,cost_center`)
+
+Frontend environment variables (read at build time unless noted):
+
+- `VITE_API_BASE_URL` (default empty): public backend origin used for every
+  API request. When empty, requests use the same-origin path `/api`. Do not
+  add `/api` to the value; trailing slashes are removed.
+- `AA014_API_TARGET` (default `http://127.0.0.1:8000`): target for the Vite
+  development proxy only.
 
 The active policy is visible at `GET /api/policy`.
 
@@ -8155,15 +8395,18 @@ decisions are documented in code:
 
 - In-memory stores: workflows and audit records are lost on restart. With
   Docker Compose they live in the backend container memory and are also lost
-  when the container is restarted or recreated. No persistent storage is used.
-- No authentication; single local analyst.
+  when the container is restarted or recreated. On Render they live in the
+  backend instance memory and are also lost on restart, redeploy or spin-down,
+  and they are not shared between instances. No persistent storage is used.
+- No authentication; single local analyst. A public deployment has the same
+  open API and is not suitable for sensitive data.
 - Seeded data only; no cloud billing integration.
 - Severity bands and the priority score are configuration and heuristics, not
   financial forecasts.
 - The MVP does not model currency conversion, credits, discounts or commitment
   accounting.
 - Future phases (LangGraph routing, controlled LLM summaries) are out of scope
-  for Phase 1.1 to Phase 1.3.
+  for Phase 1.1 to Phase 1.4.
 </file>
 
 </files>

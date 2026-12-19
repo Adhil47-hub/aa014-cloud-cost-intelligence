@@ -7,7 +7,15 @@ import type {
   WorkflowContext,
 } from "./types";
 
-const BASE = "/api";
+// Backend origin configured at build time (for example on Vercel). When it is
+// empty, requests use the same-origin /api path served by the Vite dev proxy or
+// the nginx proxy in Docker. Trailing slashes are removed from the configured
+// origin, so both "https://host" and "https://host/" work.
+const configuredBase = String(import.meta.env.VITE_API_BASE_URL ?? "")
+  .trim()
+  .replace(/\/+$/, "");
+
+const BASE = configuredBase ? `${configuredBase}/api` : "/api";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${BASE}${path}`, {
