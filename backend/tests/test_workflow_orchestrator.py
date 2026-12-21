@@ -1,4 +1,4 @@
-import app.services.workflow_orchestrator as orchestrator
+import app.services.workflow_graph as workflow_graph
 from app.services.sample_data import SCENARIO_A, SCENARIO_D
 from app.services.stores import AUDIT_STORE, WORKFLOW_STORE
 from app.services.workflow_orchestrator import (
@@ -62,7 +62,7 @@ def test_agent_failure_is_recorded(policy, make_event, monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("simulated variance failure")
 
-    monkeypatch.setattr(orchestrator, "run_variance_analysis", boom)
+    monkeypatch.setattr(workflow_graph, "run_variance_analysis", boom)
     context = run_workflow(make_event(), policy=policy)
 
     assert context.status == "FAILED"

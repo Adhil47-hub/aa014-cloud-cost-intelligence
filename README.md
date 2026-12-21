@@ -6,6 +6,10 @@ Phase 1 is complete. The project went through four phases: Phase 1.1
 and local validation) and Phase 1.4 (cloud deployment on Render and Vercel).
 Phase 1.4 passed with documented limitations.
 
+Phase 2.1 is complete: the sequential workflow orchestration now runs as a
+fixed linear LangGraph `StateGraph`. The agents, deterministic rules, API
+contracts and frontend stay unchanged.
+
 A cost snapshot enters the system, five domain agents produce structured
 findings, a deterministic decision engine evaluates every business rule, and
 the workflow returns all applicable recommendations with grounded evidence and
@@ -13,22 +17,26 @@ an audit record.
 
 ```text
 Business input (cost snapshot)
+  -> Context node (run-scoped shared workflow context)
   -> Cost Intake Agent (validation + normalisation)
   -> Variance Agent (absolute / percentage variance, severity band)
   -> Ownership & Tagging Agent (owner + required cost-allocation tags)
   -> Budget & Change Agent (budget breach + planned-change context)
   -> FinOps Decision Agent (deterministic rules, all actions kept)
-  -> Explanation + evidence
-  -> Audit record
+  -> Explanation + Audit node
   -> React UI
 ```
 
+In Phase 2.1 these steps are LangGraph nodes in one compiled linear graph. See
+"LangGraph orchestration (Phase 2.1)".
+
 ## Stack
 
-- Backend: Python 3.11+, FastAPI, Pydantic v2, pytest
+- Backend: Python 3.11+, FastAPI, Pydantic v2, pytest, LangGraph (`langgraph>=1.0,<2.0`)
 - Frontend: React 18, Vite 5, TypeScript
 - Storage: in-memory workflow and audit stores (MVP only)
-- No LangGraph, no LLM, no RAG, no vector store, no cloud billing integration
+- Orchestration: LangGraph fixed linear `StateGraph` (no conditional edges)
+- No LLM, no RAG, no vector store, no MCP, no persistent memory, no cloud billing integration
 
 ## Setup
 
@@ -54,7 +62,7 @@ cd backend
 - Swagger: http://127.0.0.1:8000/docs
 - Health: http://127.0.0.1:8000/health
 
-Run the tests (102 tests):
+Run the tests (112 tests):
 
 ```bash
 cd backend
@@ -256,8 +264,9 @@ The scenario validation confirmed these details for each of the four scenarios:
 The browser validation used Chromium. The page showed "API connected", and the
 browser console and network log showed no errors.
 
-The backend test count was 96 at Phase 1.3. It is 102 after the six CORS
-origin tests were added in Phase 1.4.
+The backend test count was 96 at Phase 1.3. It was 102 after the six CORS
+origin tests were added in Phase 1.4. It is 112 after the ten Phase 2.1
+LangGraph orchestration tests were added.
 
 Not covered by this validation: custom cost event form submission through the
 browser, other browsers, concurrent requests, and overriding the policy
@@ -443,6 +452,94 @@ Scenario outcomes with reliable evidence:
   through the frontend proxy, and scenarios B and D in the browser.
 - The Phase 1.4 review confirmed production workflow testing, but the
   repository holds no per-scenario production counts or logs.
+
+## LangGraph orchestration (Phase 2.1)
+
+Phase 2.1 replaces only the sequencing mechanism. `run_workflow()` and
+`run_scenario()` invoke one compiled LangGraph `StateGraph` through the same
+adapters. The existing agents and services are reused, and their business
+logic is unchanged.
+
+### Component mapping
+
+| Existing component | LangGraph representation |
+|---|---|
+| `build_context()` | `context` node: initialises the run-scoped shared workflow context |
+| `WorkflowContext` fields | `WorkflowState` graph state |
+| Cost Intake Agent (`run_cost_intake`) | `cost_intake` node |
+| Variance Agent (`run_variance_analysis`) | `variance` node |
+| Ownership & Tagging Agent (`run_ownership_check`) | `ownership_tagging` node |
+| Budget & Change Agent (`run_budget_change_check`, `build_change_context`) | `budget_change` node |
+| FinOps Decision Agent (`run_finops_decision`) | `finops_decision` node |
+| `build_explanation()`, `record_audit()`, workflow store save | `explanation_audit` node |
+| `run_workflow()` | Invocation of the compiled graph |
+
+### Graph
+
+```text
+START
+  -> context
+  -> cost_intake
+  -> variance
+  -> ownership_tagging
+  -> budget_change
+  -> finops_decision
+  -> explanation_audit
+  -> END
+```
+
+The graph uses explicit `add_node()` calls and fixed `add_edge()` calls only.
+There are no conditional edges, routing functions, LLM calls, RAG, vector
+database, MCP or persistence.
+
+### Graph state
+
+The typed `WorkflowState` in `backend/app/services/workflow_graph.py` holds
+the run-scoped shared workflow context fields: `workflow_id`, `scenario_id`,
+`cost_event`, `validated_event`, `validation_result`, `variance_metrics`,
+`ownership_status`, `budget_flags`, `change_context`, `agent_outputs`,
+`final_recommendation`, `explanation`, `audit_reference`, `errors`, `status`,
+`submitted_at` and `completed_at`. It adds one internal `graph_trace` list for
+node bookkeeping. The state is not persistent memory.
+
+`agent_outputs`, `errors` and `graph_trace` use additive reducers, so a node
+update appends to earlier entries and never discards an earlier trace or
+error. Each node returns explicit state updates and reuses the existing domain
+logic.
+
+### Node guards and failure behavior
+
+- Invalid input: the `cost_intake` node sets `status = INVALID_INPUT`. The
+  `variance`, `ownership_tagging` and `budget_change` nodes return a `SKIPPED`
+  trace entry and no output. The `finops_decision` node still runs and returns
+  the existing `INVALID_INPUT` result. The `explanation_audit` node still runs.
+- Domain-agent failure: the failed node records the agent error and a `FAILED`
+  trace entry. Later domain nodes and the `finops_decision` node still run.
+  The decision returns the existing `INCOMPLETE` result, and explanation,
+  audit and workflow storage complete with the existing fallback status.
+- Node guards use the linear path only; they do not change the edges.
+
+### Traceability
+
+Each node appends one `graph_trace` entry to graph state with a stable node
+identifier (`context`, `cost_intake`, `variance`, `ownership_tagging`,
+`budget_change`, `finops_decision`, `explanation_audit`), entry timestamp,
+completion timestamp, status (`COMPLETED`, `SKIPPED` or `FAILED`), short
+summary and duration in milliseconds. Each node also logs `node_enter` and
+`node_exit` lines through the `app.services.workflow_graph` logger.
+
+The `graph_trace` is internal graph bookkeeping. It is not added to
+`WorkflowContext`, `AgentTrace`, API responses or the frontend, so the Workflow
+Console keeps the same five-agent execution sequence, and internal nodes are
+not shown as business agents.
+
+### Compatibility
+
+- `POST /api/workflows` and `POST /api/scenarios/{scenario_id}/run` call the
+  compiled graph through `run_workflow()` and `run_scenario()`.
+- All API paths, response models, HTTP status codes, stores, rules, scores,
+  priorities, evidence, explanations and audit records are unchanged.
+- The frontend is unchanged and still shows the five-agent sequence.
 
 ## API endpoints
 
@@ -633,13 +730,14 @@ backend/
     models/                    cost event, agent outputs, context, explanation, audit, catalogue
     services/
       context_builder.py       run-scoped WorkflowContext
-      workflow_orchestrator.py sequencing, error handling
+      workflow_graph.py        LangGraph StateGraph nodes, state, trace, guards
+      workflow_orchestrator.py public adapters (run_workflow, run_scenario)
       explanation_service.py   grounded explanation
       evidence.py              evidence from agent outputs
       audit_service.py         audit record builder
       stores.py                in-memory workflow and audit stores
       sample_data.py           seeded anomalies and scenarios
-  tests/                       102 pytest tests (including CORS origin tests)
+  tests/                       112 pytest tests (including CORS and LangGraph tests)
   requirements.txt
 frontend/
   Dockerfile                   Node 22 build stage + nginx runtime stage
@@ -728,5 +826,9 @@ decisions are documented in code:
   financial forecasts.
 - The MVP does not model currency conversion, credits, discounts or commitment
   accounting.
-- Future phases (LangGraph routing, controlled LLM summaries) are out of scope
-  for Phase 1.1 to Phase 1.4.
+- Phase 2.1 uses a fixed linear LangGraph path only. Conditional routing
+  (Phase 2.2) and controlled LLM summaries (Phase 2.3) are not implemented.
+- The graph trace is kept in graph state and structured logs only. It is not
+  stored in the workflow store, the audit record or an observability platform.
+- Future phases (conditional routing, controlled LLM summaries) are out of scope
+  for Phase 1.1 to Phase 1.4 and Phase 2.1.
