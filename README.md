@@ -1,10 +1,10 @@
 # AA014 - Cloud Cost Anomaly Review Intelligence
 
 Deterministic Agentic AI MVP for Cloud FinOps (RealRails Batch 2).
-The project has progressed through four phases: Phase 1.1 (deterministic MVP),
-Phase 1.2 (workflow console), Phase 1.3 (Docker packaging and local
-validation) and Phase 1.4 (cloud deployment preparation for Render and
-Vercel).
+Phase 1 is complete. The project went through four phases: Phase 1.1
+(deterministic MVP), Phase 1.2 (workflow console), Phase 1.3 (Docker packaging
+and local validation) and Phase 1.4 (cloud deployment on Render and Vercel).
+Phase 1.4 passed with documented limitations.
 
 A cost snapshot enters the system, five domain agents produce structured
 findings, a deterministic decision engine evaluates every business rule, and
@@ -54,7 +54,7 @@ cd backend
 - Swagger: http://127.0.0.1:8000/docs
 - Health: http://127.0.0.1:8000/health
 
-Run the tests (96 tests):
+Run the tests (102 tests):
 
 ```bash
 cd backend
@@ -256,6 +256,9 @@ The scenario validation confirmed these details for each of the four scenarios:
 The browser validation used Chromium. The page showed "API connected", and the
 browser console and network log showed no errors.
 
+The backend test count was 96 at Phase 1.3. It is 102 after the six CORS
+origin tests were added in Phase 1.4.
+
 Not covered by this validation: custom cost event form submission through the
 browser, other browsers, concurrent requests, and overriding the policy
 environment variables. The `POST /api/workflows` endpoint is covered by the
@@ -263,9 +266,9 @@ backend test suite.
 
 ## Cloud deployment (Phase 1.4): Render + Vercel
 
-Phase 1.4 prepares the same AA014 application for two managed services:
+Phase 1.4 deployed the same AA014 application to two managed services:
 
-- Render runs the FastAPI backend.
+- Render runs the FastAPI backend on the Free plan.
 - Vercel serves the React/Vite frontend as a static site.
 
 No business logic, agent order, deterministic rules, scores, priorities,
@@ -286,10 +289,21 @@ explanations, evidence or audit records change. The frontend calls the same
   development origins stay allowed, and wildcard (`*`) entries are ignored.
 - The backend health-check URL is `GET /health` on the Render service.
 
-The steps below prepare the deployment. Creating the cloud services is a
-separate manual step. The placeholders `https://<render-service>.onrender.com`
-and `https://<project>.vercel.app` are examples only; replace them with your
-actual service URLs.
+### Production deployment
+
+| Item | Value |
+|---|---|
+| Frontend (Vercel) | https://aa014-cloud-cost-intelligence.vercel.app/ |
+| Backend (Render) | https://aa014-cloud-cost-intelligence-api.onrender.com/ |
+| Health check (Render) | https://aa014-cloud-cost-intelligence-api.onrender.com/health |
+| Reviewed deployment commit | `13f5a2caddf091c4ce6b8cfff4e0612118e0fe9a` |
+
+The reviewed deployment commit is `13f5a2caddf091c4ce6b8cfff4e0612118e0fe9a`
+("Use Render free compute plan"). It adds `plan: free` to `render.yaml` on top
+of the Phase 1.4 deployment preparation commit `7151295`.
+
+The settings and steps below document the deployed configuration. You can use
+them to recreate or redeploy the services.
 
 ### Render backend
 
@@ -299,6 +313,7 @@ enter the same values in the Render Dashboard.
 | Setting | Value |
 |---|---|
 | Service type | Web service |
+| Plan | Free (`plan: free` in `render.yaml`) |
 | Runtime | Python |
 | Root directory | `backend` |
 | Build command | `pip install -r requirements.txt` |
@@ -312,7 +327,7 @@ Environment variables on Render:
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `AA014_CORS_ORIGINS` | Yes for the Vercel frontend | Comma-separated browser origins allowed to call the API. Set it to the Vercel frontend origin, for example `https://<project>.vercel.app`. Separate multiple origins with commas. |
+| `AA014_CORS_ORIGINS` | Yes for the Vercel frontend | Comma-separated browser origins allowed to call the API. The production value is `https://aa014-cloud-cost-intelligence.vercel.app`. Separate multiple origins with commas. |
 | `AA014_MEDIUM_VARIANCE_PERCENT` | No (default `20`) | Lower bound of the MEDIUM variance band. |
 | `AA014_HIGH_VARIANCE_PERCENT` | No (default `50`) | Lower bound of the HIGH variance band. |
 | `AA014_MAX_PERIOD_DAYS` | No (default `31`) | Longest accepted cost period. |
@@ -331,7 +346,7 @@ Deployment steps:
 3. Check the health endpoint on the Render service:
 
 ```text
-https://<render-service>.onrender.com/health
+https://aa014-cloud-cost-intelligence-api.onrender.com/health
 ```
 
 The response is the existing health payload:
@@ -355,7 +370,7 @@ The Vercel project needs one environment variable:
 
 | Variable | Value | Purpose |
 |---|---|---|
-| `VITE_API_BASE_URL` | `https://<render-service>.onrender.com` | Public Render backend origin used by all API requests. Do not add `/api`; trailing slashes are removed. |
+| `VITE_API_BASE_URL` | `https://aa014-cloud-cost-intelligence-api.onrender.com` | Public Render backend origin used by all API requests. Do not add `/api`; trailing slashes are removed. |
 
 Vite reads `VITE_API_BASE_URL` at build time. Set it before the first deploy,
 and redeploy after changing it. No `vercel.json` is needed; the Vite preset and
@@ -371,6 +386,31 @@ Suggested order:
    Add other origins (for example Vercel preview origins) with commas.
 4. Open the Vercel URL and confirm that the status shows "API connected".
 
+### Phase 1.4 deployment validation
+
+The Phase 1.4 deployment review was accepted. The review reported these
+results:
+
+| Area | Result |
+|---|---|
+| Frontend deployment | Deployed on Vercel |
+| Backend deployment | Deployed on Render (Free plan) |
+| Health check | Passed: `/health` returned HTTP 200 |
+| Frontend/backend connectivity | Passed: the Vercel frontend reached the Render API |
+| Five-agent workflow execution | Passed in production |
+| Recommendation generation | Passed in production |
+| Explanation and evidence | Passed in production |
+| Audit capability | Passed in production |
+
+Production workflow testing was completed successfully. The review did not
+record exact scenario counts, evidence counts or error counts.
+
+During the Phase 1 final documentation closure, these URLs were checked again:
+`GET https://aa014-cloud-cost-intelligence-api.onrender.com/health` returned
+HTTP 200 with `{"status":"healthy","service":"aa014","version":"1.2.0"}`,
+and the Vercel frontend root returned HTTP 200. The production workflow tests
+were not repeated during the documentation closure.
+
 ### In-memory storage in the cloud
 
 Workflow contexts and audit records stay in the memory of the Render backend
@@ -379,6 +419,30 @@ instance restarts, redeploys or spins down, and they are not shared between
 instances. The Vercel frontend is static and has no data storage.
 
 The local development setup and the Docker Compose setup above stay unchanged.
+
+## Phase 1 final validation results
+
+This table separates automated local tests, Docker validation, cloud
+deployment validation and manual production workflow testing.
+
+| Check | Category | Result |
+|---|---|---|
+| Backend tests before CORS tests (`cd backend && ./.venv/Scripts/python.exe -m pytest`) | Automated local tests | 96 passed (Phase 1.3) |
+| Backend tests after CORS tests (`cd backend && ./.venv/Scripts/python.exe -m pytest`) | Automated local tests | 102 passed (re-run during documentation closure) |
+| Frontend tests (`cd frontend && npm test`) | Automated local tests | 7 passed (re-run during documentation closure) |
+| Frontend production build (`cd frontend && npm run build`) | Build | Successful (re-run during documentation closure) |
+| `docker compose config --quiet` | Docker configuration check | Passed (Phase 1.4) |
+| Docker Compose runtime regression | Docker runtime validation | Not executed in Phase 1.4: the Docker daemon was unavailable |
+| Docker Compose runtime validation of the local stack | Docker runtime validation | Passed in Phase 1.3 (see "Phase 1.3 validation") |
+| Render backend and Vercel frontend deployment | Cloud deployment validation | Deployed; see "Production deployment" |
+| Production workflow testing | Manual production workflow testing | Completed successfully in the Phase 1.4 review: connectivity, five-agent workflow, recommendation, explanation and evidence, audit |
+
+Scenario outcomes with reliable evidence:
+
+- Local Docker validation in Phase 1.3 confirmed scenarios A, B, C and D
+  through the frontend proxy, and scenarios B and D in the browser.
+- The Phase 1.4 review confirmed production workflow testing, but the
+  repository holds no per-scenario production counts or logs.
 
 ## API endpoints
 
@@ -557,7 +621,7 @@ failure and total domain-agent failure. Run them with `cd frontend && npm test`.
 
 ```text
 docker-compose.yml             local Compose setup (backend + frontend)
-render.yaml                    Render Blueprint for the backend
+render.yaml                    Render Blueprint for the backend (Free plan)
 backend/
   Dockerfile                   Python 3.12 slim image, uvicorn entry point
   .dockerignore
@@ -575,7 +639,7 @@ backend/
       audit_service.py         audit record builder
       stores.py                in-memory workflow and audit stores
       sample_data.py           seeded anomalies and scenarios
-  tests/                       96 pytest tests
+  tests/                       102 pytest tests (including CORS origin tests)
   requirements.txt
 frontend/
   Dockerfile                   Node 22 build stage + nginx runtime stage
@@ -601,7 +665,9 @@ Backend environment variables:
   listens on `8000`.
 - `AA014_CORS_ORIGINS` (default empty): comma-separated extra browser origins
   allowed to call the API, for example the Vercel frontend origin. Entries are
-  trimmed, trailing slashes are removed and wildcard (`*`) entries are ignored.
+  trimmed, trailing slashes are removed, wildcard (`*`) entries are ignored,
+  and only plain `http` or `https` origins with a hostname are accepted.
+  Entries with paths, query strings, fragments or credentials are rejected.
   The local development origins (`http://localhost:5173`,
   `http://127.0.0.1:5173`, `http://localhost:4173`,
   `http://127.0.0.1:4173`) are always allowed.
@@ -646,14 +712,18 @@ decisions are documented in code:
 
 ## Known limitations
 
-- In-memory stores: workflows and audit records are lost on restart. With
-  Docker Compose they live in the backend container memory and are also lost
-  when the container is restarted or recreated. On Render they live in the
-  backend instance memory and are also lost on restart, redeploy or spin-down,
+- In-memory storage: workflow contexts and audit records are kept in process
+  memory only. With Docker Compose they live in the backend container memory;
+  on Render they live in the backend instance memory. They are lost on
+  restart, redeployment or spin-down (including Render Free plan spin-down),
   and they are not shared between instances. No persistent storage is used.
-- No authentication; single local analyst. A public deployment has the same
-  open API and is not suitable for sensitive data.
-- Seeded data only; no cloud billing integration.
+- No authentication or production-grade access controls. The API is open;
+  single local analyst use. A public deployment is not suitable for sensitive
+  data.
+- Use synthetic demonstration data only. The seeded scenarios and anomalies are
+  for demonstration.
+- Live cloud billing integration is outside the current scope.
+- This application is an MVP, not a production FinOps platform.
 - Severity bands and the priority score are configuration and heuristics, not
   financial forecasts.
 - The MVP does not model currency conversion, credits, discounts or commitment
