@@ -88,6 +88,7 @@ backend/
     test_explanation.py
     test_finops_decision.py
     test_langgraph_orchestration.py
+    test_langgraph_routing.py
     test_ownership_tagging.py
     test_sample_scenarios.py
     test_variance.py
@@ -133,644 +134,49 @@ render.yaml
 <files>
 This section contains the contents of the repository's files.
 
-<file path="backend/app/services/workflow_graph.py">
-"""LangGraph linear workflow orchestration for AA014 (Phase 2.1).
+<file path="backend/tests/test_langgraph_routing.py">
+"""Phase 2.2 tests: deterministic LangGraph conditional routing.
 
-The graph keeps the Phase 1 business behavior and replaces only the
-sequencing mechanism. One compiled ``StateGraph`` runs a fixed linear path:
-
-START -> context -> cost_intake -> variance -> ownership_tagging ->
-budget_change -> finops_decision -> explanation_audit -> END
-
-There are no conditional edges. Invalid input and agent failures are handled
-inside nodes with guards, so the path stays linear and the Phase 1 skip and
-fallback behavior is preserved. Each node reuses the existing agents and
-services, returns explicit state updates and appends one graph trace entry.
-
-The graph state is the run-scoped shared workflow context for one execution.
-It is never persisted and it is not long-term memory.
+Routing happens after the FinOps Decision Agent. These tests prove that the
+graph selects the expected route, runs the matching route node, converges on
+the shared explanation/audit node, and keeps the Phase 1/2.1 business output.
 """
 
 from __future__ import annotations
 
 import logging
-import operator
-from datetime import datetime, timezone
-from time import perf_counter
-from typing import Annotated, Any, Literal, TypedDict
 
-from langchain_core.runnables import RunnableConfig
-from langgraph.graph import END, START, StateGraph
-from langgraph.graph.state import CompiledStateGraph
-
-from app.agents.budget_change_agent import (
-    AGENT_NAME as BUDGET_AGENT,
-    build_change_context,
-    run_budget_change_check,
-)
-from app.agents.cost_intake_agent import AGENT_NAME as INTAKE_AGENT, run_cost_intake
-from app.agents.finops_decision_agent import (
-    AGENT_NAME as DECISION_AGENT,
-    run_finops_decision,
-)
-from app.agents.ownership_tagging_agent import (
-    AGENT_NAME as OWNERSHIP_AGENT,
-    run_ownership_check,
-)
-from app.agents.variance_agent import AGENT_NAME as VARIANCE_AGENT, run_variance_analysis
-from app.config import FinOpsPolicy, get_policy
-from app.models.agent_outputs import (
-    BudgetChangeOutput,
-    DecisionOutput,
-    OwnershipOutput,
-    ValidationOutput,
-    VarianceOutput,
-)
-from app.models.cost_event import CostEvent
-from app.models.explanation import Explanation
-from app.models.workflow_context import AgentTrace, WorkflowContext
-from app.services.audit_service import record_audit
-from app.services.context_builder import build_context
-from app.services.explanation_service import build_explanation
-from app.services.stores import AUDIT_STORE, WORKFLOW_STORE, AuditStore, WorkflowStore
-
-logger = logging.getLogger(__name__)
-
-# Stable node identifiers. The order is the fixed linear execution path.
-NODE_CONTEXT = "context"
-NODE_COST_INTAKE = "cost_intake"
-NODE_VARIANCE = "variance"
-NODE_OWNERSHIP = "ownership_tagging"
-NODE_BUDGET_CHANGE = "budget_change"
-NODE_FINOPS_DECISION = "finops_decision"
-NODE_EXPLANATION_AUDIT = "explanation_audit"
-
-NODE_SEQUENCE: tuple[str, ...] = (
-    NODE_CONTEXT,
-    NODE_COST_INTAKE,
-    NODE_VARIANCE,
-    NODE_OWNERSHIP,
-    NODE_BUDGET_CHANGE,
-    NODE_FINOPS_DECISION,
-    NODE_EXPLANATION_AUDIT,
-)
-
-TraceStatus = Literal["COMPLETED", "SKIPPED", "FAILED"]
-
-
-class GraphTraceEntry(TypedDict):
-    """Simple trace of one graph node execution."""
-
-    node: str
-    status: TraceStatus
-    summary: str
-    entered_at: str
-    completed_at: str
-    duration_ms: float
-
-
-class WorkflowState(TypedDict, total=False):
-    """Typed graph state: the run-scoped shared workflow context for one run.
-
-    The business fields mirror ``WorkflowContext``. ``agent_outputs``,
-    ``errors`` and ``graph_trace`` use additive reducers so that a node update
-    appends to the earlier values and never discards an earlier trace or error.
-    ``graph_trace`` is internal graph bookkeeping and is not part of the API
-    response.
-    """
-
-    workflow_id: str
-    scenario_id: str | None
-    status: Literal["PENDING", "COMPLETED", "INVALID_INPUT", "FAILED"]
-
-    cost_event: CostEvent
-    validated_event: CostEvent | None
-    validation_result: ValidationOutput | None
-
-    variance_metrics: VarianceOutput | None
-    ownership_status: OwnershipOutput | None
-    budget_flags: BudgetChangeOutput | None
-    change_context: dict[str, Any]
-
-    agent_outputs: Annotated[list[AgentTrace], operator.add]
-    final_recommendation: DecisionOutput | None
-    explanation: Explanation | None
-    audit_reference: str | None
-    errors: Annotated[list[str], operator.add]
-
-    submitted_at: datetime
-    completed_at: datetime | None
-
-    graph_trace: Annotated[list[GraphTraceEntry], operator.add]
-
-
-NodeResult = tuple[dict[str, Any], TraceStatus, str]
-
-
-def _agent_trace(
-    *,
-    step: int,
-    agent: str,
-    status: Literal["COMPLETED", "SKIPPED", "FAILED"],
-    summary: str,
-    output: dict | None,
-    started: float,
-) -> AgentTrace:
-    return AgentTrace(
-        step=step,
-        agent=agent,
-        status=status,
-        summary=summary,
-        output=output,
-        duration_ms=round((perf_counter() - started) * 1000, 3),
-    )
-
-
-def _summary_line(validation: ValidationOutput) -> str:
-    if validation.is_valid:
-        return (
-            f"Input accepted for a {validation.period_days}-day cost period; "
-            "all required fields passed validation."
-        )
-    return f"Input rejected with {len(validation.errors)} validation error(s)."
-
-
-def _new_errors(existing: list[str], candidates: list[str]) -> list[str]:
-    """Return candidates that are not already recorded, without duplicates."""
-    seen = list(existing)
-    added: list[str] = []
-    for candidate in candidates:
-        if candidate not in seen:
-            seen.append(candidate)
-            added.append(candidate)
-    return added
-
-
-def _runtime_config(
-    config: RunnableConfig | None,
-) -> tuple[FinOpsPolicy, WorkflowStore, AuditStore]:
-    configurable = (config or {}).get("configurable", {})
-    return (
-        configurable.get("policy") or get_policy(),
-        configurable.get("workflow_store") or WORKFLOW_STORE,
-        configurable.get("audit_store") or AUDIT_STORE,
-    )
-
-
-def _input_is_valid(state: WorkflowState) -> bool:
-    return (
-        state.get("validated_event") is not None
-        and state.get("validation_result") is not None
-    )
-
-
-def context_from_state(state: WorkflowState) -> WorkflowContext:
-    """Build the existing WorkflowContext model from graph state."""
-    return WorkflowContext(
-        workflow_id=state["workflow_id"],
-        scenario_id=state.get("scenario_id"),
-        status=state.get("status", "PENDING"),
-        cost_event=state["cost_event"],
-        validated_event=state.get("validated_event"),
-        validation_result=state.get("validation_result"),
-        variance_metrics=state.get("variance_metrics"),
-        ownership_status=state.get("ownership_status"),
-        budget_flags=state.get("budget_flags"),
-        change_context=state.get("change_context", {}),
-        agent_outputs=state.get("agent_outputs", []),
-        final_recommendation=state.get("final_recommendation"),
-        explanation=state.get("explanation"),
-        audit_reference=state.get("audit_reference"),
-        errors=state.get("errors", []),
-        submitted_at=state["submitted_at"],
-        completed_at=state.get("completed_at"),
-    )
-
-
-def build_initial_state(
-    event: CostEvent, scenario_id: str | None = None
-) -> WorkflowState:
-    """Input for one graph run: the business input and empty trace lists."""
-    return WorkflowState(
-        cost_event=event,
-        scenario_id=scenario_id,
-        agent_outputs=[],
-        errors=[],
-        graph_trace=[],
-    )
-
-
-# --- Nodes -----------------------------------------------------------------
-
-
-def _context_node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
-    context = build_context(state["cost_event"], scenario_id=state.get("scenario_id"))
-    updates: dict[str, Any] = {
-        "workflow_id": context.workflow_id,
-        "scenario_id": context.scenario_id,
-        "status": context.status,
-        "cost_event": context.cost_event,
-        "validated_event": None,
-        "validation_result": None,
-        "variance_metrics": None,
-        "ownership_status": None,
-        "budget_flags": None,
-        "change_context": {},
-        "final_recommendation": None,
-        "explanation": None,
-        "audit_reference": None,
-        "submitted_at": context.submitted_at,
-        "completed_at": None,
-    }
-    return (
-        updates,
-        "COMPLETED",
-        f"Initialised run-scoped workflow context {context.workflow_id}.",
-    )
-
-
-def _cost_intake_node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
-    policy, _, _ = _runtime_config(config)
-    event = state["cost_event"]
-    started = perf_counter()
-    try:
-        validated_event, validation = run_cost_intake(event, policy)
-        summary = _summary_line(validation)
-        trace = _agent_trace(
-            step=1,
-            agent=INTAKE_AGENT,
-            status="COMPLETED",
-            summary=summary,
-            output=validation.model_dump(mode="json"),
-            started=started,
-        )
-        updates: dict[str, Any] = {
-            "validated_event": validated_event,
-            "validation_result": validation,
-            "agent_outputs": [trace],
-        }
-        node_status: TraceStatus = "COMPLETED"
-    except Exception as exc:  # pragma: no cover - defensive
-        summary = f"Cost Intake Agent failed: {exc}"
-        trace = _agent_trace(
-            step=1,
-            agent=INTAKE_AGENT,
-            status="FAILED",
-            summary=str(exc),
-            output=None,
-            started=started,
-        )
-        updates = {
-            "errors": [summary],
-            "agent_outputs": [trace],
-        }
-        node_status = "FAILED"
-
-    if updates.get("validated_event") is None or updates.get("validation_result") is None:
-        updates["status"] = "INVALID_INPUT"
-        validation = updates.get("validation_result")
-        if validation is not None:
-            extra = _new_errors(updates.get("errors", []), validation.errors)
-            if extra:
-                updates["errors"] = updates.get("errors", []) + extra
-        return (
-            updates,
-            node_status,
-            "Invalid input: analysis nodes will skip; decision, explanation and "
-            "audit still run.",
-        )
-
-    return updates, node_status, summary
-
-
-def _variance_node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
-    if not _input_is_valid(state):
-        return {}, "SKIPPED", "Skipped: no validated cost event."
-    validated = state["validated_event"]
-    assert validated is not None
-    policy, _, _ = _runtime_config(config)
-    started = perf_counter()
-    try:
-        variance = run_variance_analysis(validated, policy)
-        summary = (
-            f"{variance.direction} of {variance.percentage_variance:+.2f}% "
-            f"({variance.absolute_variance:,.2f} {validated.currency}), "
-            f"severity {variance.severity}."
-        )
-        trace = _agent_trace(
-            step=2,
-            agent=VARIANCE_AGENT,
-            status="COMPLETED",
-            summary=summary,
-            output=variance.model_dump(mode="json"),
-            started=started,
-        )
-        return {"variance_metrics": variance, "agent_outputs": [trace]}, "COMPLETED", summary
-    except Exception as exc:  # pragma: no cover - defensive
-        error = f"Variance Agent failed: {exc}"
-        trace = _agent_trace(
-            step=2,
-            agent=VARIANCE_AGENT,
-            status="FAILED",
-            summary=str(exc),
-            output=None,
-            started=started,
-        )
-        return {"errors": [error], "agent_outputs": [trace]}, "FAILED", error
-
-
-def _ownership_node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
-    if not _input_is_valid(state):
-        return {}, "SKIPPED", "Skipped: no validated cost event."
-    validated = state["validated_event"]
-    assert validated is not None
-    policy, _, _ = _runtime_config(config)
-    started = perf_counter()
-    try:
-        ownership = run_ownership_check(validated, policy)
-        summary = (
-            "Ownership and tags complete."
-            if ownership.is_compliant
-            else "Missing metadata: "
-            + (", ".join(ownership.missing_metadata) or "none")
-        )
-        trace = _agent_trace(
-            step=3,
-            agent=OWNERSHIP_AGENT,
-            status="COMPLETED",
-            summary=summary,
-            output=ownership.model_dump(mode="json"),
-            started=started,
-        )
-        return (
-            {"ownership_status": ownership, "agent_outputs": [trace]},
-            "COMPLETED",
-            summary,
-        )
-    except Exception as exc:  # pragma: no cover - defensive
-        error = f"Ownership & Tagging Agent failed: {exc}"
-        trace = _agent_trace(
-            step=3,
-            agent=OWNERSHIP_AGENT,
-            status="FAILED",
-            summary=str(exc),
-            output=None,
-            started=started,
-        )
-        return {"errors": [error], "agent_outputs": [trace]}, "FAILED", error
-
-
-def _budget_change_node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
-    if not _input_is_valid(state):
-        return {}, "SKIPPED", "Skipped: no validated cost event."
-    validated = state["validated_event"]
-    assert validated is not None
-    policy, _, _ = _runtime_config(config)
-    started = perf_counter()
-    budget: BudgetChangeOutput | None = None
-    try:
-        budget = run_budget_change_check(validated, policy)
-        change_context = build_change_context(validated, budget)
-        summary = (
-            f"Budget utilisation {budget.budget_utilisation_percent:.2f}%; "
-            + (
-                f"breach of {budget.budget_excess:,.2f} {validated.currency}"
-                if budget.budget_breached
-                else "no breach"
-            )
-            + (
-                f"; planned change {budget.change_reference or 'without reference'}"
-                if budget.planned_change
-                else "; no planned change"
-            )
-        )
-        trace = _agent_trace(
-            step=4,
-            agent=BUDGET_AGENT,
-            status="COMPLETED",
-            summary=summary,
-            output=budget.model_dump(mode="json"),
-            started=started,
-        )
-        updates: dict[str, Any] = {
-            "budget_flags": budget,
-            "change_context": change_context,
-            "agent_outputs": [trace],
-        }
-        node_status: TraceStatus = "COMPLETED"
-    except Exception as exc:  # pragma: no cover - defensive
-        error = f"Budget & Change Agent failed: {exc}"
-        trace = _agent_trace(
-            step=4,
-            agent=BUDGET_AGENT,
-            status="FAILED",
-            summary=str(exc),
-            output=None,
-            started=started,
-        )
-        updates = {"errors": [error], "agent_outputs": [trace]}
-        if budget is not None:
-            updates["budget_flags"] = budget
-        summary = error
-        node_status = "FAILED"
-
-    # Final workflow status after the last domain node (Phase 1 semantics).
-    variance = updates.get("variance_metrics", state.get("variance_metrics"))
-    ownership = updates.get("ownership_status", state.get("ownership_status"))
-    budget_flags = updates.get("budget_flags", state.get("budget_flags"))
-    if any(value is None for value in (variance, ownership, budget_flags)):
-        updates["status"] = "FAILED"
-    else:
-        updates["status"] = "COMPLETED"
-
-    return updates, node_status, summary
-
-
-def _finops_decision_node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
-    policy, _, _ = _runtime_config(config)
-    context = context_from_state(state)
-    step = len(state.get("agent_outputs", [])) + 1
-    started = perf_counter()
-    try:
-        decision = run_finops_decision(context, policy)
-        summary = (
-            "Recommendation: " + ", ".join(decision.actions)
-            if decision.actions
-            else f"No recommendation ({decision.decision_status})."
-        )
-        trace = _agent_trace(
-            step=step,
-            agent=DECISION_AGENT,
-            status="COMPLETED",
-            summary=summary,
-            output=decision.model_dump(mode="json"),
-            started=started,
-        )
-        updates: dict[str, Any] = {
-            "final_recommendation": decision,
-            "agent_outputs": [trace],
-        }
-        extra_errors = _new_errors(
-            list(state.get("errors", [])),
-            [
-                reason
-                for reason in decision.reasons
-                if decision.decision_status != "RECOMMENDED"
-            ],
-        )
-        if extra_errors:
-            updates["errors"] = extra_errors
-        return updates, "COMPLETED", summary
-    except Exception as exc:  # pragma: no cover - defensive
-        error = f"FinOps Decision Agent failed: {exc}"
-        trace = _agent_trace(
-            step=step,
-            agent=DECISION_AGENT,
-            status="FAILED",
-            summary=str(exc),
-            output=None,
-            started=started,
-        )
-        return {"errors": [error], "agent_outputs": [trace]}, "FAILED", error
-
-
-def _explanation_audit_node(
-    state: WorkflowState, config: RunnableConfig
-) -> NodeResult:
-    policy, workflow_store, audit_store = _runtime_config(config)
-    context = context_from_state(state)
-    context.explanation = build_explanation(context)
-    context.completed_at = datetime.now(timezone.utc)
-    record = record_audit(context, policy, audit_store)
-    context.audit_reference = record.audit_id
-    workflow_store.save(context)
-    summary = (
-        f"Explanation built; audit record {record.audit_id} stored; "
-        f"workflow {context.workflow_id} saved with status {context.status}."
-    )
-    updates: dict[str, Any] = {
-        "explanation": context.explanation,
-        "completed_at": context.completed_at,
-        "audit_reference": context.audit_reference,
-    }
-    return updates, "COMPLETED", summary
-
-
-# --- Graph -----------------------------------------------------------------
-
-
-def _traced(node_id: str, node_fn):
-    """Wrap a node to log entry/exit and append one graph trace entry."""
-
-    def node(state: WorkflowState, config: RunnableConfig) -> dict[str, Any]:
-        started = perf_counter()
-        entered_at = datetime.now(timezone.utc)
-        workflow_id = state.get("workflow_id")
-        logger.info(
-            "workflow_graph node_enter node=%s workflow_id=%s", node_id, workflow_id
-        )
-        try:
-            updates, status, summary = node_fn(state, config)
-        except Exception:
-            logger.exception(
-                "workflow_graph node_raise node=%s workflow_id=%s", node_id, workflow_id
-            )
-            raise
-        entry: GraphTraceEntry = {
-            "node": node_id,
-            "status": status,
-            "summary": summary,
-            "entered_at": entered_at.isoformat(),
-            "completed_at": datetime.now(timezone.utc).isoformat(),
-            "duration_ms": round((perf_counter() - started) * 1000, 3),
-        }
-        logger.info(
-            "workflow_graph node_exit node=%s workflow_id=%s status=%s duration_ms=%s",
-            node_id,
-            workflow_id,
-            status,
-            entry["duration_ms"],
-        )
-        return {**updates, "graph_trace": [entry]}
-
-    return node
-
-
-def build_workflow_graph() -> CompiledStateGraph:
-    """Build and compile the fixed linear AA014 workflow graph."""
-    graph = StateGraph(WorkflowState)
-    graph.add_node(NODE_CONTEXT, _traced(NODE_CONTEXT, _context_node))
-    graph.add_node(NODE_COST_INTAKE, _traced(NODE_COST_INTAKE, _cost_intake_node))
-    graph.add_node(NODE_VARIANCE, _traced(NODE_VARIANCE, _variance_node))
-    graph.add_node(NODE_OWNERSHIP, _traced(NODE_OWNERSHIP, _ownership_node))
-    graph.add_node(NODE_BUDGET_CHANGE, _traced(NODE_BUDGET_CHANGE, _budget_change_node))
-    graph.add_node(
-        NODE_FINOPS_DECISION, _traced(NODE_FINOPS_DECISION, _finops_decision_node)
-    )
-    graph.add_node(
-        NODE_EXPLANATION_AUDIT, _traced(NODE_EXPLANATION_AUDIT, _explanation_audit_node)
-    )
-
-    graph.add_edge(START, NODE_CONTEXT)
-    graph.add_edge(NODE_CONTEXT, NODE_COST_INTAKE)
-    graph.add_edge(NODE_COST_INTAKE, NODE_VARIANCE)
-    graph.add_edge(NODE_VARIANCE, NODE_OWNERSHIP)
-    graph.add_edge(NODE_OWNERSHIP, NODE_BUDGET_CHANGE)
-    graph.add_edge(NODE_BUDGET_CHANGE, NODE_FINOPS_DECISION)
-    graph.add_edge(NODE_FINOPS_DECISION, NODE_EXPLANATION_AUDIT)
-    graph.add_edge(NODE_EXPLANATION_AUDIT, END)
-
-    return graph.compile()
-
-
-WORKFLOW_GRAPH = build_workflow_graph()
-
-
-def run_workflow_graph(
-    event: CostEvent,
-    *,
-    policy: FinOpsPolicy | None = None,
-    scenario_id: str | None = None,
-    workflow_store: WorkflowStore | None = None,
-    audit_store: AuditStore | None = None,
-) -> WorkflowState:
-    """Invoke the compiled graph once and return the final graph state."""
-    state = build_initial_state(event, scenario_id=scenario_id)
-    config: RunnableConfig = {
-        "configurable": {
-            "policy": policy or get_policy(),
-            "workflow_store": workflow_store or WORKFLOW_STORE,
-            "audit_store": audit_store or AUDIT_STORE,
-        }
-    }
-    final_state = WORKFLOW_GRAPH.invoke(state, config=config)
-    return final_state  # type: ignore[return-value]
-</file>
-
-<file path="backend/tests/test_langgraph_orchestration.py">
-"""Phase 2.1 tests: LangGraph linear orchestration with unchanged behavior."""
-
-from __future__ import annotations
-
-import importlib.metadata
-from pathlib import Path
-
-from langgraph.graph.state import CompiledStateGraph
+import pytest
 
 import app.services.workflow_graph as workflow_graph
-from app.services.sample_data import SCENARIO_A, SCENARIO_D
+from app.services.sample_data import (
+    SCENARIO_A,
+    SCENARIO_B,
+    SCENARIO_C,
+    SCENARIO_D,
+    SCENARIOS,
+)
 from app.services.stores import AuditStore, WorkflowStore
 from app.services.workflow_graph import (
-    NODE_SEQUENCE,
-    WORKFLOW_GRAPH,
-    build_workflow_graph,
+    CONDITION_BUDGET_BREACH,
+    CONDITION_INPUT_REJECTED,
+    CONDITION_LARGE_UNEXPLAINED,
+    CONDITION_NORMAL_REVIEW,
+    CONDITION_TAG_GAP,
+    CONDITION_WORKFLOW_INCOMPLETE,
+    NODE_EXPLANATION_AUDIT,
+    ROUTE_ESCALATION_PATH,
+    ROUTE_INPUT_REJECTED,
+    ROUTE_INVESTIGATION_PATH,
+    ROUTE_NORMAL_REVIEW_PATH,
+    ROUTE_TAGGING_PATH,
+    ROUTE_WORKFLOW_INCOMPLETE,
+    SHARED_NODE_SEQUENCE,
+    evaluate_route,
+    route_after_decision,
     run_workflow_graph,
 )
 from app.services.workflow_orchestrator import run_scenario, run_workflow
-
-BACKEND_ROOT = Path(__file__).resolve().parents[1]
-REQUIREMENTS = BACKEND_ROOT / "requirements.txt"
-GRAPH_SOURCE = BACKEND_ROOT / "app" / "services" / "workflow_graph.py"
 
 FIVE_AGENTS = [
     "Cost Intake Agent",
@@ -780,153 +186,191 @@ FIVE_AGENTS = [
     "FinOps Decision Agent",
 ]
 
-EXPECTED_NODES = [
-    "context",
-    "cost_intake",
-    "variance",
-    "ownership_tagging",
-    "budget_change",
-    "finops_decision",
-    "explanation_audit",
-]
-
-EXPECTED_EDGES = [
-    ("__start__", "context"),
-    ("context", "cost_intake"),
-    ("cost_intake", "variance"),
-    ("variance", "ownership_tagging"),
-    ("ownership_tagging", "budget_change"),
-    ("budget_change", "finops_decision"),
-    ("finops_decision", "explanation_audit"),
-    ("explanation_audit", "__end__"),
-]
+SHARED = list(SHARED_NODE_SEQUENCE)
 
 
 def _isolated():
     return WorkflowStore(), AuditStore()
 
 
-def _statuses(state) -> dict[str, str]:
-    return {entry["node"]: entry["status"] for entry in state["graph_trace"]}
-
-
-def test_langgraph_is_explicit_backend_dependency():
-    lines = [
-        line.strip()
-        for line in REQUIREMENTS.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
-    assert any(line.startswith("langgraph") for line in lines)
-    assert importlib.metadata.version("langgraph")
-
-
-def test_graph_compiles_with_fixed_linear_edges():
-    compiled = build_workflow_graph()
-
-    assert isinstance(compiled, CompiledStateGraph)
-    assert isinstance(WORKFLOW_GRAPH, CompiledStateGraph)
-    assert list(NODE_SEQUENCE) == EXPECTED_NODES
-
-    drawn = WORKFLOW_GRAPH.get_graph()
-    node_ids = {node for node in drawn.nodes if not node.startswith("__")}
-    assert node_ids == set(EXPECTED_NODES)
-
-    edges = [(edge.source, edge.target, edge.conditional) for edge in drawn.edges]
-    assert len(edges) == len(EXPECTED_EDGES)
-    assert sorted((source, target) for source, target, _ in edges) == sorted(
-        EXPECTED_EDGES
-    )
-    assert all(conditional is False for _, _, conditional in edges)
-
-
-def test_public_workflow_invocation_uses_compiled_graph(
-    policy, monkeypatch, make_event
-):
-    captured: dict = {}
-    real_invoke = WORKFLOW_GRAPH.invoke
-
-    def spy(state, config=None, **kwargs):
-        result = real_invoke(state, config=config, **kwargs)
-        captured["state"] = result
-        return result
-
-    monkeypatch.setattr(WORKFLOW_GRAPH, "invoke", spy)
-    workflow_store, audit_store = _isolated()
-
-    context = run_workflow(
-        make_event(),
-        policy=policy,
-        workflow_store=workflow_store,
-        audit_store=audit_store,
-    )
-
-    assert context.status == "COMPLETED"
-    assert "state" in captured
-    assert [entry["node"] for entry in captured["state"]["graph_trace"]] == EXPECTED_NODES
-
-
-def test_valid_workflow_executes_nodes_in_fixed_order(policy):
+def _run_scenario_isolated(scenario_id: str, policy):
     workflow_store, audit_store = _isolated()
     state = run_workflow_graph(
-        SCENARIO_D.event,
+        {
+            "A_EXPECTED_GROWTH": SCENARIO_A,
+            "B_UNEXPLAINED_SPIKE": SCENARIO_B,
+            "C_BUDGET_BREACH": SCENARIO_C,
+            "D_SIMULTANEOUS_FINDINGS": SCENARIO_D,
+        }[scenario_id].event,
         policy=policy,
+        scenario_id=scenario_id,
         workflow_store=workflow_store,
         audit_store=audit_store,
     )
-
-    trace = state["graph_trace"]
-    assert [entry["node"] for entry in trace] == EXPECTED_NODES
-    assert all(entry["status"] == "COMPLETED" for entry in trace)
-    assert all(entry["entered_at"] for entry in trace)
-    assert all(entry["completed_at"] for entry in trace)
-    assert all(entry["duration_ms"] >= 0 for entry in trace)
-    assert all(entry["summary"] for entry in trace)
+    return state, workflow_store, audit_store
 
 
-def test_graph_state_preserves_run_scoped_context(policy):
-    workflow_store, audit_store = _isolated()
-    state = run_workflow_graph(
-        SCENARIO_D.event,
-        policy=policy,
-        scenario_id="D_SIMULTANEOUS_FINDINGS",
-        workflow_store=workflow_store,
-        audit_store=audit_store,
+def _traced_nodes(state) -> list[str]:
+    return [entry["node"] for entry in state["graph_trace"]]
+
+
+# --- Test A: normal path ---------------------------------------------------
+
+
+def test_scenario_a_normal_path_routes_to_normal_review(policy):
+    state, workflow_store, audit_store = _run_scenario_isolated(
+        "A_EXPECTED_GROWTH", policy
     )
 
-    assert state["workflow_id"].startswith("WF-")
-    assert state["scenario_id"] == "D_SIMULTANEOUS_FINDINGS"
-    assert state["cost_event"] == SCENARIO_D.event
-    assert state["validated_event"] is not None
-    assert state["validation_result"] is not None
-    assert state["validation_result"].is_valid is True
-    assert state["variance_metrics"] is not None
-    assert state["ownership_status"] is not None
-    assert state["budget_flags"] is not None
-    assert state["change_context"]
-    assert [trace.agent for trace in state["agent_outputs"]] == FIVE_AGENTS
-    assert [trace.step for trace in state["agent_outputs"]] == [1, 2, 3, 4, 5]
-    assert state["final_recommendation"] is not None
-    assert state["explanation"] is not None
-    assert state["audit_reference"] == f"AUD-{state['workflow_id']}"
-    assert state["errors"] == []
     assert state["status"] == "COMPLETED"
-    assert state["submitted_at"] is not None
-    assert state["completed_at"] is not None
+    assert _traced_nodes(state) == [
+        *SHARED,
+        "route_normal_review",
+        NODE_EXPLANATION_AUDIT,
+    ]
+    assert all(entry["status"] == "COMPLETED" for entry in state["graph_trace"])
 
+    selection = state["route_selection"]
+    assert selection is not None
+    assert selection["condition"] == CONDITION_NORMAL_REVIEW
+    assert selection["route"] == ROUTE_NORMAL_REVIEW_PATH
+    assert selection["destination"] == "route_normal_review"
+    assert "approved planned change" in selection["reason"]
+    assert "CHG-1042" in selection["reason"]
 
-def test_scenario_d_matches_phase_1_deterministic_output(policy):
-    workflow_store, audit_store = _isolated()
-    context = run_scenario(
-        "D_SIMULTANEOUS_FINDINGS",
-        policy=policy,
-        workflow_store=workflow_store,
-        audit_store=audit_store,
-    )
-
-    assert context is not None
-    decision = context.final_recommendation
+    decision = state["final_recommendation"]
     assert decision is not None
     assert decision.decision_status == "RECOMMENDED"
+    assert decision.actions == ["OWNER_REVIEW"]
+    assert decision.triggered_rules == ["R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE"]
+    assert decision.priority == "MEDIUM"
+    assert decision.score == 45
+    assert len(decision.evidence) == 9
+
+    explanation = state["explanation"]
+    assert explanation is not None
+    assert explanation.headline == "1 recommendation for res-prod-api-01: OWNER_REVIEW."
+    assert explanation.evidence
+    assert explanation.rule_reasons == decision.reasons
+
+    record = audit_store.get(state["audit_reference"])
+    assert record is not None
+    assert record.agent_sequence == FIVE_AGENTS
+    assert record.final_actions == ["OWNER_REVIEW"]
+    assert record.triggered_rules == ["R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE"]
+    assert record.fallback_status == "NONE"
+    assert workflow_store.get(state["workflow_id"]) is not None
+
+    # Route nodes are not business agents.
+    assert [trace.agent for trace in state["agent_outputs"]] == FIVE_AGENTS
+    assert [trace.step for trace in state["agent_outputs"]] == [1, 2, 3, 4, 5]
+
+
+# --- Test B: meaningful alternate path (investigation) ---------------------
+
+
+def test_scenario_b_alternate_investigation_path(policy):
+    state, _, audit_store = _run_scenario_isolated("B_UNEXPLAINED_SPIKE", policy)
+
+    assert state["status"] == "COMPLETED"
+    assert _traced_nodes(state) == [
+        *SHARED,
+        "route_investigation",
+        NODE_EXPLANATION_AUDIT,
+    ]
+    assert all(entry["status"] == "COMPLETED" for entry in state["graph_trace"])
+
+    selection = state["route_selection"]
+    assert selection is not None
+    assert selection["condition"] == CONDITION_LARGE_UNEXPLAINED
+    assert selection["route"] == ROUTE_INVESTIGATION_PATH
+    assert selection["destination"] == "route_investigation"
+    assert "INVESTIGATE_SPIKE" in selection["reason"]
+    assert "+80.00%" in selection["reason"]
+    assert "no approved planned change" in selection["reason"]
+
+    decision = state["final_recommendation"]
+    assert decision is not None
+    assert decision.actions == ["INVESTIGATE_SPIKE"]
+    assert decision.triggered_rules == ["R04_LARGE_UNEXPLAINED_VARIANCE"]
+    assert decision.priority == "HIGH"
+    assert decision.score == 75
+    assert len(decision.evidence) == 9
+
+    explanation = state["explanation"]
+    assert explanation is not None
+    assert explanation.headline == (
+        "1 recommendation for res-data-lake-07: INVESTIGATE_SPIKE."
+    )
+    assert explanation.evidence
+
+    record = audit_store.get(state["audit_reference"])
+    assert record is not None
+    assert record.final_actions == ["INVESTIGATE_SPIKE"]
+    assert record.fallback_status == "NONE"
+
+
+# --- Test C: additional scenario (escalation) ------------------------------
+
+
+def test_scenario_c_escalation_path(policy):
+    state, _, audit_store = _run_scenario_isolated("C_BUDGET_BREACH", policy)
+
+    assert state["status"] == "COMPLETED"
+    assert _traced_nodes(state) == [
+        *SHARED,
+        "route_escalation",
+        NODE_EXPLANATION_AUDIT,
+    ]
+    selection = state["route_selection"]
+    assert selection is not None
+    assert selection["condition"] == CONDITION_BUDGET_BREACH
+    assert selection["route"] == ROUTE_ESCALATION_PATH
+    assert selection["destination"] == "route_escalation"
+    assert "92,000.00 USD" in selection["reason"]
+    assert "90,000.00 USD" in selection["reason"]
+
+    decision = state["final_recommendation"]
+    assert decision is not None
+    assert decision.actions == ["BUDGET_ESCALATION"]
+    assert decision.triggered_rules == ["R03_BUDGET_THRESHOLD_BREACH"]
+    assert decision.priority == "HIGH"
+    assert decision.score == 15
+    assert len(decision.evidence) == 9
+
+    explanation = state["explanation"]
+    assert explanation is not None
+    assert explanation.headline == (
+        "1 recommendation for res-batch-etl-03: BUDGET_ESCALATION."
+    )
+    assert explanation.evidence
+
+    record = audit_store.get(state["audit_reference"])
+    assert record is not None
+    assert record.final_actions == ["BUDGET_ESCALATION"]
+    assert record.fallback_status == "NONE"
+
+
+# --- Simultaneous findings stay intact -------------------------------------
+
+
+def test_scenario_d_simultaneous_findings_keep_all_actions_and_use_tagging_route(
+    policy,
+):
+    state, _, audit_store = _run_scenario_isolated("D_SIMULTANEOUS_FINDINGS", policy)
+
+    assert _traced_nodes(state) == [*SHARED, "route_tagging", NODE_EXPLANATION_AUDIT]
+    selection = state["route_selection"]
+    assert selection is not None
+    assert selection["condition"] == CONDITION_TAG_GAP
+    assert selection["route"] == ROUTE_TAGGING_PATH
+    assert selection["reason"] == (
+        "Decision action TAGGING_FIX applies: missing owner, tag:team, "
+        "tag:cost_center."
+    )
+
+    decision = state["final_recommendation"]
+    assert decision is not None
     assert decision.actions == [
         "TAGGING_FIX",
         "BUDGET_ESCALATION",
@@ -940,38 +384,65 @@ def test_scenario_d_matches_phase_1_deterministic_output(policy):
     ]
     assert decision.priority == "HIGH"
     assert decision.score == 95
-    assert decision.reasons == [
-        "R01_OWNER_MISSING: No owner is recorded for res-legacy-report-02, so no "
-        "accountable team can review this cost finding.",
-        "R02_REQUIRED_TAGS_MISSING: Required cost-allocation tags are missing: "
-        "team, cost_center.",
-        "R03_BUDGET_THRESHOLD_BREACH: Current spend 46,000.00 USD exceeds the "
-        "budget of 30,000.00 USD by 16,000.00 USD (153.33% of budget).",
-        "R04_LARGE_UNEXPLAINED_VARIANCE: Cost increased +130.00% (26,000.00 USD) "
-        "above baseline and no approved planned change is recorded. The "
-        "large-variance band starts at 50.00%.",
-    ]
-    assert [(item.source_agent, item.metric, item.value) for item in decision.evidence] == [
-        ("Variance Agent", "Baseline cost", "20,000.00 USD"),
-        ("Variance Agent", "Current cost", "46,000.00 USD"),
-        ("Variance Agent", "Absolute variance", "26,000.00 USD"),
-        ("Variance Agent", "Percentage variance", "+130.00%"),
-        ("Ownership & Tagging Agent", "Owner", "missing"),
-        ("Ownership & Tagging Agent", "Required tags", "missing team, cost_center"),
-        ("Budget & Change Agent", "Budget threshold", "30,000.00 USD"),
-        ("Budget & Change Agent", "Budget utilisation", "153.33%"),
-        ("Budget & Change Agent", "Planned change", "none"),
-    ]
-    assert [trace.agent for trace in context.agent_outputs] == FIVE_AGENTS
-    assert [trace.status for trace in context.agent_outputs] == ["COMPLETED"] * 5
-    assert context.explanation is not None
-    assert context.explanation.headline == (
+
+    explanation = state["explanation"]
+    assert explanation is not None
+    assert explanation.headline == (
         "3 recommendations for res-legacy-report-02: "
         "TAGGING_FIX, BUDGET_ESCALATION, INVESTIGATE_SPIKE."
     )
 
+    record = audit_store.get(state["audit_reference"])
+    assert record is not None
+    assert record.final_actions == [
+        "TAGGING_FIX",
+        "BUDGET_ESCALATION",
+        "INVESTIGATE_SPIKE",
+    ]
+    assert record.fallback_status == "NONE"
 
-def test_invalid_input_preserves_skip_and_finalize_behavior(policy, make_event):
+
+@pytest.mark.parametrize(
+    ("scenario_id", "expected_rule", "expected_action"),
+    [
+        ("E_NO_ACTION", "R07_NO_FINDINGS", "NO_ACTION"),
+        ("F_MODERATE_UNEXPLAINED", "R05_MODERATE_UNEXPLAINED_VARIANCE", "OWNER_REVIEW"),
+    ],
+)
+def test_no_action_and_moderate_growth_use_normal_review_path(
+    policy, scenario_id, expected_rule, expected_action
+):
+    workflow_store, audit_store = _isolated()
+    state = run_workflow_graph(
+        SCENARIOS[scenario_id].event,
+        policy=policy,
+        scenario_id=scenario_id,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+
+    assert _traced_nodes(state) == [
+        *SHARED,
+        "route_normal_review",
+        NODE_EXPLANATION_AUDIT,
+    ]
+    selection = state["route_selection"]
+    assert selection is not None
+    assert selection["condition"] == CONDITION_NORMAL_REVIEW
+    assert selection["route"] == ROUTE_NORMAL_REVIEW_PATH
+
+    decision = state["final_recommendation"]
+    assert decision is not None
+    assert decision.actions == [expected_action]
+    assert decision.triggered_rules == [expected_rule]
+    assert state["explanation"] is not None
+    assert audit_store.get(state["audit_reference"]) is not None
+
+
+# --- Invalid input and incomplete workflow routes --------------------------
+
+
+def test_invalid_input_routes_to_input_rejected(policy, make_event):
     workflow_store, audit_store = _isolated()
     state = run_workflow_graph(
         make_event(baseline_cost=0),
@@ -981,36 +452,35 @@ def test_invalid_input_preserves_skip_and_finalize_behavior(policy, make_event):
     )
 
     assert state["status"] == "INVALID_INPUT"
-    assert _statuses(state) == {
-        "context": "COMPLETED",
-        "cost_intake": "COMPLETED",
-        "variance": "SKIPPED",
-        "ownership_tagging": "SKIPPED",
-        "budget_change": "SKIPPED",
-        "finops_decision": "COMPLETED",
-        "explanation_audit": "COMPLETED",
-    }
-    assert [entry["node"] for entry in state["graph_trace"]] == EXPECTED_NODES
-    assert state["variance_metrics"] is None
-    assert state["ownership_status"] is None
-    assert state["budget_flags"] is None
-    assert [trace.agent for trace in state["agent_outputs"]] == [
-        "Cost Intake Agent",
-        "FinOps Decision Agent",
+    assert _traced_nodes(state) == [
+        *SHARED,
+        "route_input_rejected",
+        NODE_EXPLANATION_AUDIT,
     ]
-    assert state["final_recommendation"] is not None
-    assert state["final_recommendation"].decision_status == "INVALID_INPUT"
-    assert state["final_recommendation"].actions == []
-    assert any("baseline_cost" in error for error in state["errors"])
-    assert state["explanation"] is not None
-    assert workflow_store.get(state["workflow_id"]) is not None
+    selection = state["route_selection"]
+    assert selection is not None
+    assert selection["condition"] == CONDITION_INPUT_REJECTED
+    assert selection["route"] == ROUTE_INPUT_REJECTED
+    assert "INVALID_INPUT" in selection["reason"]
+
+    decision = state["final_recommendation"]
+    assert decision is not None
+    assert decision.decision_status == "INVALID_INPUT"
+    assert decision.actions == []
+
+    explanation = state["explanation"]
+    assert explanation is not None
+    assert explanation.headline == (
+        "Input rejected by the Cost Intake Agent. "
+        "No review recommendation was produced."
+    )
     record = audit_store.get(state["audit_reference"])
     assert record is not None
     assert record.fallback_status == "INPUT_REJECTED"
-    assert record.status == "INVALID_INPUT"
+    assert workflow_store.get(state["workflow_id"]) is not None
 
 
-def test_domain_agent_failure_keeps_failed_incomplete_and_finalizes(
+def test_domain_agent_failure_routes_to_workflow_incomplete(
     policy, make_event, monkeypatch
 ):
     def boom(*args, **kwargs):
@@ -1026,73 +496,389 @@ def test_domain_agent_failure_keeps_failed_incomplete_and_finalizes(
     )
 
     assert state["status"] == "FAILED"
-    statuses = _statuses(state)
-    assert statuses["variance"] == "FAILED"
-    assert statuses["ownership_tagging"] == "COMPLETED"
-    assert statuses["budget_change"] == "COMPLETED"
-    assert statuses["finops_decision"] == "COMPLETED"
-    assert statuses["explanation_audit"] == "COMPLETED"
-    assert any("Variance Agent failed" in error for error in state["errors"])
-    assert any("R90_WORKFLOW_INCOMPLETE" in error for error in state["errors"])
-    failed = [trace for trace in state["agent_outputs"] if trace.status == "FAILED"]
-    assert len(failed) == 1
-    assert failed[0].agent == "Variance Agent"
-    assert state["final_recommendation"] is not None
-    assert state["final_recommendation"].decision_status == "INCOMPLETE"
-    assert state["final_recommendation"].actions == []
+    assert _traced_nodes(state) == [
+        *SHARED,
+        "route_workflow_incomplete",
+        NODE_EXPLANATION_AUDIT,
+    ]
+    selection = state["route_selection"]
+    assert selection is not None
+    assert selection["condition"] == CONDITION_WORKFLOW_INCOMPLETE
+    assert selection["route"] == ROUTE_WORKFLOW_INCOMPLETE
+    assert "missing output(s): variance_metrics" in selection["reason"]
+
+    decision = state["final_recommendation"]
+    assert decision is not None
+    assert decision.decision_status == "INCOMPLETE"
+    assert decision.actions == []
     assert state["explanation"] is not None
-    assert workflow_store.get(state["workflow_id"]) is not None
+    assert any("Variance Agent failed" in error for error in state["errors"])
+
     record = audit_store.get(state["audit_reference"])
     assert record is not None
     assert record.fallback_status == "AGENT_FAILURE"
-    assert record.status == "FAILED"
     assert record.errors == state["errors"]
+    assert workflow_store.get(state["workflow_id"]) is not None
 
 
-def test_workflow_and_audit_stores_receive_completed_result(policy):
+def test_decision_agent_failure_still_routes_and_finalizes(
+    policy, make_event, monkeypatch
+):
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated decision failure")
+
+    monkeypatch.setattr(workflow_graph, "run_finops_decision", boom)
     workflow_store, audit_store = _isolated()
-    context = run_workflow(
-        SCENARIO_A.event,
+    state = run_workflow_graph(
+        make_event(),
         policy=policy,
         workflow_store=workflow_store,
         audit_store=audit_store,
     )
 
-    stored = workflow_store.get(context.workflow_id)
-    assert stored is not None
-    assert stored.model_dump() == context.model_dump()
+    assert _traced_nodes(state) == [
+        *SHARED,
+        "route_workflow_incomplete",
+        NODE_EXPLANATION_AUDIT,
+    ]
+    selection = state["route_selection"]
+    assert selection is not None
+    assert selection["condition"] == CONDITION_WORKFLOW_INCOMPLETE
+    assert selection["route"] == ROUTE_WORKFLOW_INCOMPLETE
+    assert "produced no output" in selection["reason"]
+    assert state["final_recommendation"] is None
+    assert state["explanation"] is not None
+    assert state["explanation"].headline == (
+        "No recommendation is available for this workflow."
+    )
+    assert any("FinOps Decision Agent failed" in error for error in state["errors"])
+    assert audit_store.get(state["audit_reference"]) is not None
+    assert workflow_store.get(state["workflow_id"]) is not None
+
+
+# --- Routing function tests and boundary conditions ------------------------
+
+
+def test_evaluate_route_and_router_agree_on_precedence(policy):
+    state, _, _ = _run_scenario_isolated("D_SIMULTANEOUS_FINDINGS", policy)
+    decision = state["final_recommendation"]
+    assert decision is not None
+
+    # Budget escalation and spike together: escalation path wins by the fixed
+    # route precedence, but both actions stay in the decision.
+    budget_and_spike = decision.model_copy(
+        update={"actions": ["BUDGET_ESCALATION", "INVESTIGATE_SPIKE"]}
+    )
+    state["final_recommendation"] = budget_and_spike
+    assert evaluate_route(state)["route"] == ROUTE_ESCALATION_PATH
+    assert evaluate_route(state)["condition"] == CONDITION_BUDGET_BREACH
+    assert route_after_decision(state) == "route_escalation"
+
+    # Tag gap with budget breach and spike: tagging path wins.
+    state["final_recommendation"] = decision.model_copy(
+        update={
+            "actions": ["TAGGING_FIX", "BUDGET_ESCALATION", "INVESTIGATE_SPIKE"]
+        }
+    )
+    assert evaluate_route(state)["route"] == ROUTE_TAGGING_PATH
+    assert route_after_decision(state) == "route_tagging"
+    assert state["final_recommendation"].actions == [
+        "TAGGING_FIX",
+        "BUDGET_ESCALATION",
+        "INVESTIGATE_SPIKE",
+    ]
+
+    # Owner review without an approved change: normal review path.
+    state["final_recommendation"] = decision.model_copy(
+        update={"actions": ["OWNER_REVIEW"]}
+    )
+    assert evaluate_route(state)["condition"] == CONDITION_NORMAL_REVIEW
+    assert "moderate variance" in evaluate_route(state)["reason"]
+    assert route_after_decision(state) == "route_normal_review"
+
+    # No action: normal review path.
+    state["final_recommendation"] = decision.model_copy(
+        update={"actions": ["NO_ACTION"]}
+    )
+    selection = evaluate_route(state)
+    assert selection["condition"] == CONDITION_NORMAL_REVIEW
+    assert selection["route"] == ROUTE_NORMAL_REVIEW_PATH
+    assert "NO_ACTION" in selection["reason"]
+
+    # Missing decision output: incomplete workflow route.
+    state["final_recommendation"] = None
+    selection = evaluate_route(state)
+    assert selection["condition"] == CONDITION_WORKFLOW_INCOMPLETE
+    assert selection["destination"] == "route_workflow_incomplete"
+
+
+def test_planned_change_owner_review_reason_is_grounded(policy):
+    state, _, _ = _run_scenario_isolated("A_EXPECTED_GROWTH", policy)
+    selection = evaluate_route(state)
+    assert selection["condition"] == CONDITION_NORMAL_REVIEW
+    assert selection["route"] == ROUTE_NORMAL_REVIEW_PATH
+    assert "OWNER_REVIEW" in selection["reason"]
+    assert "CHG-1042" in selection["reason"]
+
+
+def test_route_boundary_large_variance_band(policy, make_event):
+    workflow_store, audit_store = _isolated()
+    at_high_band = run_workflow_graph(
+        make_event(
+            baseline_cost=10_000,
+            current_cost=15_000,
+            budget_threshold=20_000,
+        ),
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+    assert at_high_band["route_selection"]["route"] == ROUTE_INVESTIGATION_PATH
+    assert at_high_band["final_recommendation"].actions == ["INVESTIGATE_SPIKE"]
+
+    workflow_store, audit_store = _isolated()
+    below_high_band = run_workflow_graph(
+        make_event(
+            baseline_cost=10_000,
+            current_cost=14_900,
+            budget_threshold=20_000,
+        ),
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+    assert below_high_band["route_selection"]["route"] == ROUTE_NORMAL_REVIEW_PATH
+    assert below_high_band["route_selection"]["condition"] == CONDITION_NORMAL_REVIEW
+    assert below_high_band["final_recommendation"].actions == ["OWNER_REVIEW"]
+
+
+def test_route_boundary_budget_threshold(policy, make_event):
+    workflow_store, audit_store = _isolated()
+    above_budget = run_workflow_graph(
+        make_event(
+            baseline_cost=10_000,
+            current_cost=11_000,
+            budget_threshold=10_500,
+        ),
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+    assert above_budget["route_selection"]["condition"] == CONDITION_BUDGET_BREACH
+    assert above_budget["route_selection"]["route"] == ROUTE_ESCALATION_PATH
+    assert above_budget["final_recommendation"].actions == ["BUDGET_ESCALATION"]
+
+    workflow_store, audit_store = _isolated()
+    at_budget = run_workflow_graph(
+        make_event(
+            baseline_cost=10_000,
+            current_cost=11_000,
+            budget_threshold=11_000,
+        ),
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+    assert at_budget["route_selection"]["condition"] == CONDITION_NORMAL_REVIEW
+    assert at_budget["route_selection"]["route"] == ROUTE_NORMAL_REVIEW_PATH
+    assert at_budget["final_recommendation"].actions == ["NO_ACTION"]
+
+
+def test_route_boundary_owner_gap_and_tag_gap(policy, make_event):
+    workflow_store, audit_store = _isolated()
+    owner_missing = run_workflow_graph(
+        make_event(owner=None),
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+    assert owner_missing["route_selection"]["condition"] == CONDITION_TAG_GAP
+    assert owner_missing["route_selection"]["route"] == ROUTE_TAGGING_PATH
+    assert "missing owner" in owner_missing["route_selection"]["reason"]
+    assert owner_missing["final_recommendation"].actions == ["TAGGING_FIX"]
+
+    workflow_store, audit_store = _isolated()
+    tag_missing = run_workflow_graph(
+        make_event(
+            tags={"environment": "production", "team": "platform-team"},
+        ),
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+    assert tag_missing["route_selection"]["condition"] == CONDITION_TAG_GAP
+    assert tag_missing["route_selection"]["route"] == ROUTE_TAGGING_PATH
+    assert "tag:cost_center" in tag_missing["route_selection"]["reason"]
+    assert tag_missing["final_recommendation"].actions == ["TAGGING_FIX"]
+
+
+# --- Traceability and contracts --------------------------------------------
+
+
+def test_route_selection_is_traced_and_logged(policy, caplog):
+    with caplog.at_level(logging.INFO, logger="app.services.workflow_graph"):
+        state, _, _ = _run_scenario_isolated("C_BUDGET_BREACH", policy)
+
+    route_entry = next(
+        entry for entry in state["graph_trace"] if entry["node"] == "route_escalation"
+    )
+    assert route_entry["status"] == "COMPLETED"
+    assert "Route escalation_path selected for condition BUDGET_BREACH" in (
+        route_entry["summary"]
+    )
+    assert "92,000.00 USD" in route_entry["summary"]
+    assert route_entry["entered_at"]
+    assert route_entry["completed_at"]
+    assert route_entry["duration_ms"] >= 0
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "route_evaluated" in message
+        and "route=escalation_path" in message
+        and "condition=BUDGET_BREACH" in message
+        for message in messages
+    )
+    assert any(
+        "route_selected" in message
+        and "destination=route_escalation" in message
+        for message in messages
+    )
+    assert any("node_enter node=route_escalation" in message for message in messages)
+    assert any("node_exit node=route_escalation" in message for message in messages)
+
+
+def test_route_data_stays_internal_to_graph_state(policy):
+    workflow_store, audit_store = _isolated()
+    context = run_workflow(
+        SCENARIO_C.event,
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+
+    payload = context.model_dump(mode="json")
+    assert "graph_trace" not in payload
+    assert "route_selection" not in payload
+    assert "route" not in payload
+    assert set(payload) == {
+        "workflow_id",
+        "scenario_id",
+        "status",
+        "cost_event",
+        "validated_event",
+        "validation_result",
+        "variance_metrics",
+        "ownership_status",
+        "budget_flags",
+        "change_context",
+        "agent_outputs",
+        "final_recommendation",
+        "explanation",
+        "audit_reference",
+        "errors",
+        "submitted_at",
+        "completed_at",
+    }
+
     record = audit_store.get(context.audit_reference)
     assert record is not None
-    assert record.workflow_id == context.workflow_id
-    assert record.agent_sequence == FIVE_AGENTS
-    assert record.final_actions == ["OWNER_REVIEW"]
-    assert record.fallback_status == "NONE"
+    record_payload = record.model_dump(mode="json")
+    assert "route_selection" not in record_payload
+    assert "graph_trace" not in record_payload
 
 
-def test_no_llm_routing_rag_vector_db_or_mcp_introduced():
-    source = GRAPH_SOURCE.read_text(encoding="utf-8")
-    assert "add_conditional_edges" not in source
-    assert "MemorySaver" not in source
-    assert "checkpointer" not in source
+def test_api_response_contract_is_unchanged(client):
+    response = client.post("/api/scenarios/B_UNEXPLAINED_SPIKE/run")
 
-    drawn = WORKFLOW_GRAPH.get_graph()
-    assert all(edge.conditional is False for edge in drawn.edges)
-    assert len(list(drawn.edges)) == len(EXPECTED_EDGES)
+    assert response.status_code == 201
+    body = response.json()
+    assert body["status"] == "COMPLETED"
+    assert "route_selection" not in body
+    assert "graph_trace" not in body
+    decision = body["final_recommendation"]
+    assert decision["actions"] == ["INVESTIGATE_SPIKE"]
+    assert body["explanation"]["headline"] == (
+        "1 recommendation for res-data-lake-07: INVESTIGATE_SPIKE."
+    )
+    assert body["audit_reference"] == f"AUD-{body['workflow_id']}"
 
-    requirements = REQUIREMENTS.read_text(encoding="utf-8").lower()
-    for forbidden in (
-        "openai",
-        "anthropic",
-        "google-generativeai",
-        "langchain-openai",
-        "langchain-google",
-        "chromadb",
-        "faiss",
-        "pinecone",
-        "qdrant",
-        "mcp",
-    ):
-        assert forbidden not in requirements
+
+def test_workflow_store_isolation_between_runs(policy):
+    workflow_store, audit_store = _isolated()
+    first = run_workflow(
+        SCENARIO_A.event,
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+    second = run_workflow(
+        SCENARIO_B.event,
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+
+    assert first.workflow_id != second.workflow_id
+    assert first.audit_reference != second.audit_reference
+    assert workflow_store.get(first.workflow_id).final_recommendation.actions == [
+        "OWNER_REVIEW"
+    ]
+    assert workflow_store.get(second.workflow_id).final_recommendation.actions == [
+        "INVESTIGATE_SPIKE"
+    ]
+
+    other_workflow_store, other_audit_store = _isolated()
+    assert other_workflow_store.get(first.workflow_id) is None
+    assert other_audit_store.get(first.audit_reference) is None
+
+
+@pytest.mark.parametrize(
+    ("scenario_id", "action", "route"),
+    [
+        ("A_EXPECTED_GROWTH", "OWNER_REVIEW", ROUTE_NORMAL_REVIEW_PATH),
+        ("B_UNEXPLAINED_SPIKE", "INVESTIGATE_SPIKE", ROUTE_INVESTIGATION_PATH),
+        ("C_BUDGET_BREACH", "BUDGET_ESCALATION", ROUTE_ESCALATION_PATH),
+        ("D_SIMULTANEOUS_FINDINGS", "TAGGING_FIX", ROUTE_TAGGING_PATH),
+    ],
+)
+def test_each_route_keeps_explanation_evidence_and_audit(
+    policy, scenario_id, action, route
+):
+    workflow_store, audit_store = _isolated()
+    state = run_workflow_graph(
+        SCENARIOS[scenario_id].event,
+        policy=policy,
+        scenario_id=scenario_id,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+
+    assert state["route_selection"]["route"] == route
+    decision = state["final_recommendation"]
+    assert decision is not None
+    assert action in decision.actions
+    explanation = state["explanation"]
+    assert explanation is not None
+    assert explanation.evidence
+    assert explanation.rule_reasons == decision.reasons
+    assert audit_store.get(state["audit_reference"]) is not None
+    assert workflow_store.get(state["workflow_id"]) is not None
+
+
+def test_run_scenario_facade_preserves_result(policy):
+    workflow_store, audit_store = _isolated()
+    context = run_scenario(
+        "B_UNEXPLAINED_SPIKE",
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+    assert context is not None
+    assert context.status == "COMPLETED"
+    assert context.final_recommendation.actions == ["INVESTIGATE_SPIKE"]
+    assert context.explanation is not None
+    assert context.explanation.evidence
+    assert audit_store.get(context.audit_reference) is not None
 </file>
 
 <file path="backend/app/agents/__init__.py">
@@ -2199,87 +1985,864 @@ WORKFLOW_STORE = WorkflowStore()
 AUDIT_STORE = AuditStore()
 </file>
 
-<file path="backend/app/services/workflow_orchestrator.py">
-"""Workflow adapter for AA014 (Phase 2.1: LangGraph linear orchestration).
+<file path="backend/app/services/workflow_graph.py">
+"""LangGraph workflow orchestration for AA014 (Phase 2.1 and 2.2).
 
-Sequence (Product Bible section 14, implemented as a fixed linear LangGraph
-StateGraph in ``app.services.workflow_graph``):
+The graph keeps the Phase 1 business behavior and replaces only the
+sequencing mechanism. One compiled ``StateGraph`` runs a fixed shared path
+and then selects one deterministic route after the decision:
 
-business input -> context -> Cost Intake Agent -> Variance Agent ->
-Ownership & Tagging Agent -> Budget & Change Agent -> FinOps Decision Agent ->
-explanation -> audit.
+START -> context -> cost_intake -> variance -> ownership_tagging ->
+budget_change -> finops_decision
+  -> conditional route (Product Bible section 20 and existing outcomes)
+  -> explanation_audit -> END
 
-This module keeps the existing public adapters (``run_workflow``,
-``run_scenario``, ``summarise``). Sequencing, node guards and graph trace live
-in the compiled graph; business logic stays in the agents.
+Routes read only the completed ``final_recommendation`` and existing agent
+outputs. The FinOps Decision Agent still evaluates every rule, so routing
+never suppresses a recommendation and simultaneous findings stay intact.
+Invalid input and agent failures are still handled inside nodes with guards;
+the route then only selects the matching follow-up node. Every route converges
+on the shared ``explanation_audit`` node. Each node reuses the existing agents
+and services, returns explicit state updates and appends one graph trace entry.
+
+The graph state is the run-scoped shared workflow context for one execution.
+It is never persisted and it is not long-term memory.
 """
 
 from __future__ import annotations
 
+import logging
+import operator
+from datetime import datetime, timezone
+from time import perf_counter
+from typing import Annotated, Any, Literal, TypedDict
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+
+from app.agents.budget_change_agent import (
+    AGENT_NAME as BUDGET_AGENT,
+    build_change_context,
+    run_budget_change_check,
+)
+from app.agents.cost_intake_agent import AGENT_NAME as INTAKE_AGENT, run_cost_intake
+from app.agents.finops_decision_agent import (
+    AGENT_NAME as DECISION_AGENT,
+    run_finops_decision,
+)
+from app.agents.ownership_tagging_agent import (
+    AGENT_NAME as OWNERSHIP_AGENT,
+    run_ownership_check,
+)
+from app.agents.variance_agent import AGENT_NAME as VARIANCE_AGENT, run_variance_analysis
 from app.config import FinOpsPolicy, get_policy
-from app.models.catalog import WorkflowSummary
+from app.models.agent_outputs import (
+    BudgetChangeOutput,
+    DecisionOutput,
+    OwnershipOutput,
+    ValidationOutput,
+    VarianceOutput,
+)
 from app.models.cost_event import CostEvent
-from app.models.workflow_context import WorkflowContext
-from app.services.sample_data import get_scenario
+from app.models.explanation import Explanation
+from app.models.workflow_context import AgentTrace, WorkflowContext
+from app.services.audit_service import record_audit
+from app.services.context_builder import build_context
+from app.services.explanation_service import build_explanation
 from app.services.stores import AUDIT_STORE, WORKFLOW_STORE, AuditStore, WorkflowStore
-from app.services.workflow_graph import context_from_state, run_workflow_graph
+
+logger = logging.getLogger(__name__)
+
+# Stable node identifiers. The order is the fixed linear execution path.
+NODE_CONTEXT = "context"
+NODE_COST_INTAKE = "cost_intake"
+NODE_VARIANCE = "variance"
+NODE_OWNERSHIP = "ownership_tagging"
+NODE_BUDGET_CHANGE = "budget_change"
+NODE_FINOPS_DECISION = "finops_decision"
+NODE_EXPLANATION_AUDIT = "explanation_audit"
+
+NODE_ROUTE_INPUT_REJECTED = "route_input_rejected"
+NODE_ROUTE_WORKFLOW_INCOMPLETE = "route_workflow_incomplete"
+NODE_ROUTE_TAGGING = "route_tagging"
+NODE_ROUTE_ESCALATION = "route_escalation"
+NODE_ROUTE_INVESTIGATION = "route_investigation"
+NODE_ROUTE_NORMAL_REVIEW = "route_normal_review"
+
+# Nodes that always execute in this fixed order before the conditional edge.
+SHARED_NODE_SEQUENCE: tuple[str, ...] = (
+    NODE_CONTEXT,
+    NODE_COST_INTAKE,
+    NODE_VARIANCE,
+    NODE_OWNERSHIP,
+    NODE_BUDGET_CHANGE,
+    NODE_FINOPS_DECISION,
+)
+
+# Stable route identifiers (Product Bible section 20 and existing outcomes).
+ROUTE_INPUT_REJECTED = "input_rejected"
+ROUTE_WORKFLOW_INCOMPLETE = "workflow_incomplete"
+ROUTE_TAGGING_PATH = "tagging_path"
+ROUTE_ESCALATION_PATH = "escalation_path"
+ROUTE_INVESTIGATION_PATH = "investigation_path"
+ROUTE_NORMAL_REVIEW_PATH = "normal_review_path"
+
+# Condition codes reported in the route trace and logs.
+CONDITION_INPUT_REJECTED = "INPUT_REJECTED"
+CONDITION_WORKFLOW_INCOMPLETE = "WORKFLOW_INCOMPLETE"
+CONDITION_TAG_GAP = "TAG_GAP"
+CONDITION_BUDGET_BREACH = "BUDGET_BREACH"
+CONDITION_LARGE_UNEXPLAINED = "LARGE_UNEXPLAINED"
+CONDITION_NORMAL_REVIEW = "NORMAL_REVIEW"
+
+ROUTE_DESTINATIONS: dict[str, str] = {
+    ROUTE_INPUT_REJECTED: NODE_ROUTE_INPUT_REJECTED,
+    ROUTE_WORKFLOW_INCOMPLETE: NODE_ROUTE_WORKFLOW_INCOMPLETE,
+    ROUTE_TAGGING_PATH: NODE_ROUTE_TAGGING,
+    ROUTE_ESCALATION_PATH: NODE_ROUTE_ESCALATION,
+    ROUTE_INVESTIGATION_PATH: NODE_ROUTE_INVESTIGATION,
+    ROUTE_NORMAL_REVIEW_PATH: NODE_ROUTE_NORMAL_REVIEW,
+}
+
+ROUTE_NODE_SEQUENCE: tuple[str, ...] = tuple(ROUTE_DESTINATIONS.values())
+
+# Deterministic precedence when several findings apply at the same time. It
+# follows the existing reporting order ACTION_ORDER and Product Bible section
+# 13 (metadata and budget hard rules first). The route never removes findings.
+ROUTE_ACTION_PRECEDENCE: tuple[tuple[str, str], ...] = (
+    ("TAGGING_FIX", ROUTE_TAGGING_PATH),
+    ("BUDGET_ESCALATION", ROUTE_ESCALATION_PATH),
+    ("INVESTIGATE_SPIKE", ROUTE_INVESTIGATION_PATH),
+)
+
+TraceStatus = Literal["COMPLETED", "SKIPPED", "FAILED"]
 
 
-def run_workflow(
+class GraphTraceEntry(TypedDict):
+    """Simple trace of one graph node execution."""
+
+    node: str
+    status: TraceStatus
+    summary: str
+    entered_at: str
+    completed_at: str
+    duration_ms: float
+
+
+class RouteSelection(TypedDict):
+    """One deterministic route choice after the FinOps Decision Agent."""
+
+    condition: str
+    route: str
+    destination: str
+    reason: str
+
+
+class WorkflowState(TypedDict, total=False):
+    """Typed graph state: the run-scoped shared workflow context for one run.
+
+    The business fields mirror ``WorkflowContext``. ``agent_outputs``,
+    ``errors`` and ``graph_trace`` use additive reducers so that a node update
+    appends to the earlier values and never discards an earlier trace or error.
+    ``graph_trace`` and ``route_selection`` are internal graph bookkeeping and
+    are not part of the API response.
+    """
+
+    workflow_id: str
+    scenario_id: str | None
+    status: Literal["PENDING", "COMPLETED", "INVALID_INPUT", "FAILED"]
+
+    cost_event: CostEvent
+    validated_event: CostEvent | None
+    validation_result: ValidationOutput | None
+
+    variance_metrics: VarianceOutput | None
+    ownership_status: OwnershipOutput | None
+    budget_flags: BudgetChangeOutput | None
+    change_context: dict[str, Any]
+
+    agent_outputs: Annotated[list[AgentTrace], operator.add]
+    final_recommendation: DecisionOutput | None
+    explanation: Explanation | None
+    audit_reference: str | None
+    errors: Annotated[list[str], operator.add]
+
+    submitted_at: datetime
+    completed_at: datetime | None
+
+    route_selection: RouteSelection | None
+    graph_trace: Annotated[list[GraphTraceEntry], operator.add]
+
+
+NodeResult = tuple[dict[str, Any], TraceStatus, str]
+
+
+def _agent_trace(
+    *,
+    step: int,
+    agent: str,
+    status: Literal["COMPLETED", "SKIPPED", "FAILED"],
+    summary: str,
+    output: dict | None,
+    started: float,
+) -> AgentTrace:
+    return AgentTrace(
+        step=step,
+        agent=agent,
+        status=status,
+        summary=summary,
+        output=output,
+        duration_ms=round((perf_counter() - started) * 1000, 3),
+    )
+
+
+def _summary_line(validation: ValidationOutput) -> str:
+    if validation.is_valid:
+        return (
+            f"Input accepted for a {validation.period_days}-day cost period; "
+            "all required fields passed validation."
+        )
+    return f"Input rejected with {len(validation.errors)} validation error(s)."
+
+
+def _new_errors(existing: list[str], candidates: list[str]) -> list[str]:
+    """Return candidates that are not already recorded, without duplicates."""
+    seen = list(existing)
+    added: list[str] = []
+    for candidate in candidates:
+        if candidate not in seen:
+            seen.append(candidate)
+            added.append(candidate)
+    return added
+
+
+def _runtime_config(
+    config: RunnableConfig | None,
+) -> tuple[FinOpsPolicy, WorkflowStore, AuditStore]:
+    configurable = (config or {}).get("configurable", {})
+    return (
+        configurable.get("policy") or get_policy(),
+        configurable.get("workflow_store") or WORKFLOW_STORE,
+        configurable.get("audit_store") or AUDIT_STORE,
+    )
+
+
+def _input_is_valid(state: WorkflowState) -> bool:
+    return (
+        state.get("validated_event") is not None
+        and state.get("validation_result") is not None
+    )
+
+
+def context_from_state(state: WorkflowState) -> WorkflowContext:
+    """Build the existing WorkflowContext model from graph state."""
+    return WorkflowContext(
+        workflow_id=state["workflow_id"],
+        scenario_id=state.get("scenario_id"),
+        status=state.get("status", "PENDING"),
+        cost_event=state["cost_event"],
+        validated_event=state.get("validated_event"),
+        validation_result=state.get("validation_result"),
+        variance_metrics=state.get("variance_metrics"),
+        ownership_status=state.get("ownership_status"),
+        budget_flags=state.get("budget_flags"),
+        change_context=state.get("change_context", {}),
+        agent_outputs=state.get("agent_outputs", []),
+        final_recommendation=state.get("final_recommendation"),
+        explanation=state.get("explanation"),
+        audit_reference=state.get("audit_reference"),
+        errors=state.get("errors", []),
+        submitted_at=state["submitted_at"],
+        completed_at=state.get("completed_at"),
+    )
+
+
+def build_initial_state(
+    event: CostEvent, scenario_id: str | None = None
+) -> WorkflowState:
+    """Input for one graph run: the business input and empty trace lists."""
+    return WorkflowState(
+        cost_event=event,
+        scenario_id=scenario_id,
+        agent_outputs=[],
+        errors=[],
+        route_selection=None,
+        graph_trace=[],
+    )
+
+
+# --- Nodes -----------------------------------------------------------------
+
+
+def _context_node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
+    context = build_context(state["cost_event"], scenario_id=state.get("scenario_id"))
+    updates: dict[str, Any] = {
+        "workflow_id": context.workflow_id,
+        "scenario_id": context.scenario_id,
+        "status": context.status,
+        "cost_event": context.cost_event,
+        "validated_event": None,
+        "validation_result": None,
+        "variance_metrics": None,
+        "ownership_status": None,
+        "budget_flags": None,
+        "change_context": {},
+        "final_recommendation": None,
+        "explanation": None,
+        "audit_reference": None,
+        "submitted_at": context.submitted_at,
+        "completed_at": None,
+    }
+    return (
+        updates,
+        "COMPLETED",
+        f"Initialised run-scoped workflow context {context.workflow_id}.",
+    )
+
+
+def _cost_intake_node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
+    policy, _, _ = _runtime_config(config)
+    event = state["cost_event"]
+    started = perf_counter()
+    try:
+        validated_event, validation = run_cost_intake(event, policy)
+        summary = _summary_line(validation)
+        trace = _agent_trace(
+            step=1,
+            agent=INTAKE_AGENT,
+            status="COMPLETED",
+            summary=summary,
+            output=validation.model_dump(mode="json"),
+            started=started,
+        )
+        updates: dict[str, Any] = {
+            "validated_event": validated_event,
+            "validation_result": validation,
+            "agent_outputs": [trace],
+        }
+        node_status: TraceStatus = "COMPLETED"
+    except Exception as exc:  # pragma: no cover - defensive
+        summary = f"Cost Intake Agent failed: {exc}"
+        trace = _agent_trace(
+            step=1,
+            agent=INTAKE_AGENT,
+            status="FAILED",
+            summary=str(exc),
+            output=None,
+            started=started,
+        )
+        updates = {
+            "errors": [summary],
+            "agent_outputs": [trace],
+        }
+        node_status = "FAILED"
+
+    if updates.get("validated_event") is None or updates.get("validation_result") is None:
+        updates["status"] = "INVALID_INPUT"
+        validation = updates.get("validation_result")
+        if validation is not None:
+            extra = _new_errors(updates.get("errors", []), validation.errors)
+            if extra:
+                updates["errors"] = updates.get("errors", []) + extra
+        return (
+            updates,
+            node_status,
+            "Invalid input: analysis nodes will skip; decision, explanation and "
+            "audit still run.",
+        )
+
+    return updates, node_status, summary
+
+
+def _variance_node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
+    if not _input_is_valid(state):
+        return {}, "SKIPPED", "Skipped: no validated cost event."
+    validated = state["validated_event"]
+    assert validated is not None
+    policy, _, _ = _runtime_config(config)
+    started = perf_counter()
+    try:
+        variance = run_variance_analysis(validated, policy)
+        summary = (
+            f"{variance.direction} of {variance.percentage_variance:+.2f}% "
+            f"({variance.absolute_variance:,.2f} {validated.currency}), "
+            f"severity {variance.severity}."
+        )
+        trace = _agent_trace(
+            step=2,
+            agent=VARIANCE_AGENT,
+            status="COMPLETED",
+            summary=summary,
+            output=variance.model_dump(mode="json"),
+            started=started,
+        )
+        return {"variance_metrics": variance, "agent_outputs": [trace]}, "COMPLETED", summary
+    except Exception as exc:  # pragma: no cover - defensive
+        error = f"Variance Agent failed: {exc}"
+        trace = _agent_trace(
+            step=2,
+            agent=VARIANCE_AGENT,
+            status="FAILED",
+            summary=str(exc),
+            output=None,
+            started=started,
+        )
+        return {"errors": [error], "agent_outputs": [trace]}, "FAILED", error
+
+
+def _ownership_node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
+    if not _input_is_valid(state):
+        return {}, "SKIPPED", "Skipped: no validated cost event."
+    validated = state["validated_event"]
+    assert validated is not None
+    policy, _, _ = _runtime_config(config)
+    started = perf_counter()
+    try:
+        ownership = run_ownership_check(validated, policy)
+        summary = (
+            "Ownership and tags complete."
+            if ownership.is_compliant
+            else "Missing metadata: "
+            + (", ".join(ownership.missing_metadata) or "none")
+        )
+        trace = _agent_trace(
+            step=3,
+            agent=OWNERSHIP_AGENT,
+            status="COMPLETED",
+            summary=summary,
+            output=ownership.model_dump(mode="json"),
+            started=started,
+        )
+        return (
+            {"ownership_status": ownership, "agent_outputs": [trace]},
+            "COMPLETED",
+            summary,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        error = f"Ownership & Tagging Agent failed: {exc}"
+        trace = _agent_trace(
+            step=3,
+            agent=OWNERSHIP_AGENT,
+            status="FAILED",
+            summary=str(exc),
+            output=None,
+            started=started,
+        )
+        return {"errors": [error], "agent_outputs": [trace]}, "FAILED", error
+
+
+def _budget_change_node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
+    if not _input_is_valid(state):
+        return {}, "SKIPPED", "Skipped: no validated cost event."
+    validated = state["validated_event"]
+    assert validated is not None
+    policy, _, _ = _runtime_config(config)
+    started = perf_counter()
+    budget: BudgetChangeOutput | None = None
+    try:
+        budget = run_budget_change_check(validated, policy)
+        change_context = build_change_context(validated, budget)
+        summary = (
+            f"Budget utilisation {budget.budget_utilisation_percent:.2f}%; "
+            + (
+                f"breach of {budget.budget_excess:,.2f} {validated.currency}"
+                if budget.budget_breached
+                else "no breach"
+            )
+            + (
+                f"; planned change {budget.change_reference or 'without reference'}"
+                if budget.planned_change
+                else "; no planned change"
+            )
+        )
+        trace = _agent_trace(
+            step=4,
+            agent=BUDGET_AGENT,
+            status="COMPLETED",
+            summary=summary,
+            output=budget.model_dump(mode="json"),
+            started=started,
+        )
+        updates: dict[str, Any] = {
+            "budget_flags": budget,
+            "change_context": change_context,
+            "agent_outputs": [trace],
+        }
+        node_status: TraceStatus = "COMPLETED"
+    except Exception as exc:  # pragma: no cover - defensive
+        error = f"Budget & Change Agent failed: {exc}"
+        trace = _agent_trace(
+            step=4,
+            agent=BUDGET_AGENT,
+            status="FAILED",
+            summary=str(exc),
+            output=None,
+            started=started,
+        )
+        updates = {"errors": [error], "agent_outputs": [trace]}
+        if budget is not None:
+            updates["budget_flags"] = budget
+        summary = error
+        node_status = "FAILED"
+
+    # Final workflow status after the last domain node (Phase 1 semantics).
+    variance = updates.get("variance_metrics", state.get("variance_metrics"))
+    ownership = updates.get("ownership_status", state.get("ownership_status"))
+    budget_flags = updates.get("budget_flags", state.get("budget_flags"))
+    if any(value is None for value in (variance, ownership, budget_flags)):
+        updates["status"] = "FAILED"
+    else:
+        updates["status"] = "COMPLETED"
+
+    return updates, node_status, summary
+
+
+def _finops_decision_node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
+    policy, _, _ = _runtime_config(config)
+    context = context_from_state(state)
+    step = len(state.get("agent_outputs", [])) + 1
+    started = perf_counter()
+    try:
+        decision = run_finops_decision(context, policy)
+        summary = (
+            "Recommendation: " + ", ".join(decision.actions)
+            if decision.actions
+            else f"No recommendation ({decision.decision_status})."
+        )
+        trace = _agent_trace(
+            step=step,
+            agent=DECISION_AGENT,
+            status="COMPLETED",
+            summary=summary,
+            output=decision.model_dump(mode="json"),
+            started=started,
+        )
+        updates: dict[str, Any] = {
+            "final_recommendation": decision,
+            "agent_outputs": [trace],
+        }
+        extra_errors = _new_errors(
+            list(state.get("errors", [])),
+            [
+                reason
+                for reason in decision.reasons
+                if decision.decision_status != "RECOMMENDED"
+            ],
+        )
+        if extra_errors:
+            updates["errors"] = extra_errors
+        return updates, "COMPLETED", summary
+    except Exception as exc:  # pragma: no cover - defensive
+        error = f"FinOps Decision Agent failed: {exc}"
+        trace = _agent_trace(
+            step=step,
+            agent=DECISION_AGENT,
+            status="FAILED",
+            summary=str(exc),
+            output=None,
+            started=started,
+        )
+        return {"errors": [error], "agent_outputs": [trace]}, "FAILED", error
+
+
+def _explanation_audit_node(
+    state: WorkflowState, config: RunnableConfig
+) -> NodeResult:
+    policy, workflow_store, audit_store = _runtime_config(config)
+    context = context_from_state(state)
+    context.explanation = build_explanation(context)
+    context.completed_at = datetime.now(timezone.utc)
+    record = record_audit(context, policy, audit_store)
+    context.audit_reference = record.audit_id
+    workflow_store.save(context)
+    summary = (
+        f"Explanation built; audit record {record.audit_id} stored; "
+        f"workflow {context.workflow_id} saved with status {context.status}."
+    )
+    updates: dict[str, Any] = {
+        "explanation": context.explanation,
+        "completed_at": context.completed_at,
+        "audit_reference": context.audit_reference,
+    }
+    return updates, "COMPLETED", summary
+
+
+# --- Deterministic routing (Phase 2.2) -------------------------------------
+
+
+def evaluate_route(state: WorkflowState) -> RouteSelection:
+    """Deterministic routing test on the completed decision output.
+
+    Pure function: it reads the existing decision status, decision actions and
+    domain agent outputs, and returns the condition, route, destination node
+    and a short reason. It never changes the decision or suppresses a finding.
+    """
+    decision = state.get("final_recommendation")
+
+    if decision is None:
+        return RouteSelection(
+            condition=CONDITION_WORKFLOW_INCOMPLETE,
+            route=ROUTE_WORKFLOW_INCOMPLETE,
+            destination=NODE_ROUTE_WORKFLOW_INCOMPLETE,
+            reason=(
+                "FinOps Decision Agent produced no output, so the workflow "
+                "is incomplete."
+            ),
+        )
+
+    if decision.decision_status == "INVALID_INPUT":
+        validation = state.get("validation_result")
+        error_count = (
+            len(validation.errors) if validation is not None else len(decision.reasons)
+        )
+        return RouteSelection(
+            condition=CONDITION_INPUT_REJECTED,
+            route=ROUTE_INPUT_REJECTED,
+            destination=NODE_ROUTE_INPUT_REJECTED,
+            reason=(
+                f"Decision status is INVALID_INPUT after {error_count} validation "
+                "error(s); no review route applies."
+            ),
+        )
+
+    if decision.decision_status == "INCOMPLETE":
+        missing = [
+            name
+            for name in (
+                "validated_event",
+                "variance_metrics",
+                "ownership_status",
+                "budget_flags",
+            )
+            if state.get(name) is None
+        ]
+        detail = (
+            "missing output(s): " + ", ".join(missing)
+            if missing
+            else "an agent output is missing"
+        )
+        return RouteSelection(
+            condition=CONDITION_WORKFLOW_INCOMPLETE,
+            route=ROUTE_WORKFLOW_INCOMPLETE,
+            destination=NODE_ROUTE_WORKFLOW_INCOMPLETE,
+            reason=(
+                f"Decision status is INCOMPLETE ({detail}); no recommendation "
+                "route applies."
+            ),
+        )
+
+    actions = list(decision.actions)
+
+    if "TAGGING_FIX" in actions:
+        ownership = state.get("ownership_status")
+        gaps = (
+            ", ".join(ownership.missing_metadata)
+            if ownership is not None and ownership.missing_metadata
+            else "owner or tag metadata"
+        )
+        return RouteSelection(
+            condition=CONDITION_TAG_GAP,
+            route=ROUTE_TAGGING_PATH,
+            destination=NODE_ROUTE_TAGGING,
+            reason=f"Decision action TAGGING_FIX applies: missing {gaps}.",
+        )
+
+    if "BUDGET_ESCALATION" in actions:
+        budget = state.get("budget_flags")
+        currency = state["cost_event"].currency
+        detail = (
+            f"spend {budget.current_cost:,.2f} {currency} exceeds the budget of "
+            f"{budget.budget_threshold:,.2f} {currency} by "
+            f"{budget.budget_excess:,.2f} {currency} "
+            f"({budget.budget_utilisation_percent:.2f}% of budget)"
+            if budget is not None
+            else "budget threshold breach"
+        )
+        return RouteSelection(
+            condition=CONDITION_BUDGET_BREACH,
+            route=ROUTE_ESCALATION_PATH,
+            destination=NODE_ROUTE_ESCALATION,
+            reason=f"Decision action BUDGET_ESCALATION applies: {detail}.",
+        )
+
+    if "INVESTIGATE_SPIKE" in actions:
+        variance = state.get("variance_metrics")
+        currency = state["cost_event"].currency
+        detail = (
+            f"cost increased {variance.percentage_variance:+.2f}% "
+            f"({variance.absolute_variance:,.2f} {currency}) with severity "
+            f"{variance.severity} and no approved planned change"
+            if variance is not None
+            else "large unexplained variance"
+        )
+        return RouteSelection(
+            condition=CONDITION_LARGE_UNEXPLAINED,
+            route=ROUTE_INVESTIGATION_PATH,
+            destination=NODE_ROUTE_INVESTIGATION,
+            reason=f"Decision action INVESTIGATE_SPIKE applies: {detail}.",
+        )
+
+    # Normal review path: OWNER_REVIEW (approved planned change or moderate
+    # unexplained variance) or NO_ACTION.
+    budget = state.get("budget_flags")
+    if "OWNER_REVIEW" in actions and budget is not None and budget.planned_change:
+        reason = (
+            "Decision action OWNER_REVIEW applies; an approved planned change is "
+            f"recorded ({budget.change_reference or 'no reference'})."
+        )
+    elif "OWNER_REVIEW" in actions:
+        reason = (
+            "Decision action OWNER_REVIEW applies for a moderate variance without "
+            "an approved planned change."
+        )
+    else:
+        reason = (
+            "No tag gap, budget breach, large unexplained variance or owner "
+            f"review applies; decision actions: {', '.join(actions) or 'none'}."
+        )
+    return RouteSelection(
+        condition=CONDITION_NORMAL_REVIEW,
+        route=ROUTE_NORMAL_REVIEW_PATH,
+        destination=NODE_ROUTE_NORMAL_REVIEW,
+        reason=reason,
+    )
+
+
+def route_after_decision(state: WorkflowState) -> str:
+    """LangGraph conditional-edge router: evaluate and select one route."""
+    selection = evaluate_route(state)
+    workflow_id = state.get("workflow_id")
+    logger.info(
+        "workflow_graph route_evaluated workflow_id=%s route=%s condition=%s",
+        workflow_id,
+        selection["route"],
+        selection["condition"],
+    )
+    logger.info(
+        "workflow_graph route_selected workflow_id=%s route=%s destination=%s reason=%s",
+        workflow_id,
+        selection["route"],
+        selection["destination"],
+        selection["reason"],
+    )
+    return selection["destination"]
+
+
+def _make_route_node():
+    """Build the handler for one route node.
+
+    The route node records the route selection in graph state and completes
+    the route trace. It does not change the decision, explanation or audit.
+    """
+
+    def node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
+        selection = evaluate_route(state)
+        summary = (
+            f"Route {selection['route']} selected for condition "
+            f"{selection['condition']}: {selection['reason']}"
+        )
+        return {"route_selection": selection}, "COMPLETED", summary
+
+    return node
+
+
+# --- Graph -----------------------------------------------------------------
+
+
+def _traced(node_id: str, node_fn):
+    """Wrap a node to log entry/exit and append one graph trace entry."""
+
+    def node(state: WorkflowState, config: RunnableConfig) -> dict[str, Any]:
+        started = perf_counter()
+        entered_at = datetime.now(timezone.utc)
+        workflow_id = state.get("workflow_id")
+        logger.info(
+            "workflow_graph node_enter node=%s workflow_id=%s", node_id, workflow_id
+        )
+        try:
+            updates, status, summary = node_fn(state, config)
+        except Exception:
+            logger.exception(
+                "workflow_graph node_raise node=%s workflow_id=%s", node_id, workflow_id
+            )
+            raise
+        entry: GraphTraceEntry = {
+            "node": node_id,
+            "status": status,
+            "summary": summary,
+            "entered_at": entered_at.isoformat(),
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "duration_ms": round((perf_counter() - started) * 1000, 3),
+        }
+        logger.info(
+            "workflow_graph node_exit node=%s workflow_id=%s status=%s duration_ms=%s",
+            node_id,
+            workflow_id,
+            status,
+            entry["duration_ms"],
+        )
+        return {**updates, "graph_trace": [entry]}
+
+    return node
+
+
+def build_workflow_graph() -> CompiledStateGraph:
+    """Build and compile the AA014 workflow graph with deterministic routes."""
+    graph = StateGraph(WorkflowState)
+    graph.add_node(NODE_CONTEXT, _traced(NODE_CONTEXT, _context_node))
+    graph.add_node(NODE_COST_INTAKE, _traced(NODE_COST_INTAKE, _cost_intake_node))
+    graph.add_node(NODE_VARIANCE, _traced(NODE_VARIANCE, _variance_node))
+    graph.add_node(NODE_OWNERSHIP, _traced(NODE_OWNERSHIP, _ownership_node))
+    graph.add_node(NODE_BUDGET_CHANGE, _traced(NODE_BUDGET_CHANGE, _budget_change_node))
+    graph.add_node(
+        NODE_FINOPS_DECISION, _traced(NODE_FINOPS_DECISION, _finops_decision_node)
+    )
+    for route_node in ROUTE_DESTINATIONS.values():
+        graph.add_node(route_node, _traced(route_node, _make_route_node()))
+        graph.add_edge(route_node, NODE_EXPLANATION_AUDIT)
+    graph.add_node(
+        NODE_EXPLANATION_AUDIT, _traced(NODE_EXPLANATION_AUDIT, _explanation_audit_node)
+    )
+
+    graph.add_edge(START, NODE_CONTEXT)
+    graph.add_edge(NODE_CONTEXT, NODE_COST_INTAKE)
+    graph.add_edge(NODE_COST_INTAKE, NODE_VARIANCE)
+    graph.add_edge(NODE_VARIANCE, NODE_OWNERSHIP)
+    graph.add_edge(NODE_OWNERSHIP, NODE_BUDGET_CHANGE)
+    graph.add_edge(NODE_BUDGET_CHANGE, NODE_FINOPS_DECISION)
+    graph.add_conditional_edges(
+        NODE_FINOPS_DECISION,
+        route_after_decision,
+        {route_node: route_node for route_node in ROUTE_DESTINATIONS.values()},
+    )
+    graph.add_edge(NODE_EXPLANATION_AUDIT, END)
+
+    return graph.compile()
+
+
+WORKFLOW_GRAPH = build_workflow_graph()
+
+
+def run_workflow_graph(
     event: CostEvent,
     *,
     policy: FinOpsPolicy | None = None,
     scenario_id: str | None = None,
     workflow_store: WorkflowStore | None = None,
     audit_store: AuditStore | None = None,
-) -> WorkflowContext:
-    """Execute one complete workflow through the compiled LangGraph graph."""
-    final_state = run_workflow_graph(
-        event,
-        policy=policy or get_policy(),
-        scenario_id=scenario_id,
-        workflow_store=workflow_store or WORKFLOW_STORE,
-        audit_store=audit_store or AUDIT_STORE,
-    )
-    return context_from_state(final_state)
-
-
-def run_scenario(
-    scenario_id: str,
-    *,
-    policy: FinOpsPolicy | None = None,
-    workflow_store: WorkflowStore | None = None,
-    audit_store: AuditStore | None = None,
-) -> WorkflowContext | None:
-    """Run one of the seeded sample scenarios. Returns None if it is unknown."""
-    scenario = get_scenario(scenario_id)
-    if scenario is None:
-        return None
-    return run_workflow(
-        scenario.event,
-        policy=policy,
-        scenario_id=scenario.scenario_id,
-        workflow_store=workflow_store,
-        audit_store=audit_store,
-    )
-
-
-def summarise(context: WorkflowContext) -> WorkflowSummary:
-    decision = context.final_recommendation
-    return WorkflowSummary(
-        workflow_id=context.workflow_id,
-        scenario_id=context.scenario_id,
-        resource_id=context.cost_event.resource_id,
-        resource_name=context.cost_event.resource_name,
-        status=context.status,
-        decision_status=decision.decision_status if decision else None,
-        actions=decision.actions if decision else [],
-        priority=decision.priority if decision else None,
-        triggered_rules=decision.triggered_rules if decision else [],
-        submitted_at=context.submitted_at,
-        completed_at=context.completed_at,
-        audit_reference=context.audit_reference,
-    )
+) -> WorkflowState:
+    """Invoke the compiled graph once and return the final graph state."""
+    state = build_initial_state(event, scenario_id=scenario_id)
+    config: RunnableConfig = {
+        "configurable": {
+            "policy": policy or get_policy(),
+            "workflow_store": workflow_store or WORKFLOW_STORE,
+            "audit_store": audit_store or AUDIT_STORE,
+        }
+    }
+    final_state = WORKFLOW_GRAPH.invoke(state, config=config)
+    return final_state  # type: ignore[return-value]
 </file>
 
 <file path="backend/app/__init__.py">
@@ -2804,6 +3367,392 @@ def test_explanation_has_no_recommendation_without_decision(policy, event):
     assert explanation.evidence == []
 </file>
 
+<file path="backend/tests/test_langgraph_orchestration.py">
+"""LangGraph orchestration tests: Phase 2.1 linear graph, Phase 2.2 routes.
+
+The Phase 2.1 business checks stay in this file. The graph topology checks now
+expect the six deterministic conditional routes added in Phase 2.2.
+"""
+
+from __future__ import annotations
+
+import importlib.metadata
+from pathlib import Path
+
+from langgraph.graph.state import CompiledStateGraph
+
+import app.services.workflow_graph as workflow_graph
+from app.services.sample_data import SCENARIO_A, SCENARIO_D
+from app.services.stores import AuditStore, WorkflowStore
+from app.services.workflow_graph import (
+    NODE_EXPLANATION_AUDIT,
+    ROUTE_DESTINATIONS,
+    SHARED_NODE_SEQUENCE,
+    WORKFLOW_GRAPH,
+    build_workflow_graph,
+    run_workflow_graph,
+)
+from app.services.workflow_orchestrator import run_scenario, run_workflow
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+REQUIREMENTS = BACKEND_ROOT / "requirements.txt"
+GRAPH_SOURCE = BACKEND_ROOT / "app" / "services" / "workflow_graph.py"
+
+FIVE_AGENTS = [
+    "Cost Intake Agent",
+    "Variance Agent",
+    "Ownership & Tagging Agent",
+    "Budget & Change Agent",
+    "FinOps Decision Agent",
+]
+
+ROUTE_NODES = [
+    "route_input_rejected",
+    "route_workflow_incomplete",
+    "route_tagging",
+    "route_escalation",
+    "route_investigation",
+    "route_normal_review",
+]
+
+EXPECTED_SHARED_NODES = [
+    "context",
+    "cost_intake",
+    "variance",
+    "ownership_tagging",
+    "budget_change",
+    "finops_decision",
+]
+
+EXPECTED_NODES = [*EXPECTED_SHARED_NODES, *ROUTE_NODES, "explanation_audit"]
+
+EXPECTED_FIXED_EDGES = [
+    ("__start__", "context"),
+    ("context", "cost_intake"),
+    ("cost_intake", "variance"),
+    ("variance", "ownership_tagging"),
+    ("ownership_tagging", "budget_change"),
+    ("budget_change", "finops_decision"),
+    ("explanation_audit", "__end__"),
+    *[(node, "explanation_audit") for node in ROUTE_NODES],
+]
+
+EXPECTED_CONDITIONAL_EDGES = [("finops_decision", node) for node in ROUTE_NODES]
+
+
+def _isolated():
+    return WorkflowStore(), AuditStore()
+
+
+def _statuses(state) -> dict[str, str]:
+    return {entry["node"]: entry["status"] for entry in state["graph_trace"]}
+
+
+def test_langgraph_is_explicit_backend_dependency():
+    lines = [
+        line.strip()
+        for line in REQUIREMENTS.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert any(line.startswith("langgraph") for line in lines)
+    assert importlib.metadata.version("langgraph")
+
+
+def test_graph_compiles_with_explicit_conditional_routes():
+    compiled = build_workflow_graph()
+
+    assert isinstance(compiled, CompiledStateGraph)
+    assert isinstance(WORKFLOW_GRAPH, CompiledStateGraph)
+    assert list(SHARED_NODE_SEQUENCE) == EXPECTED_SHARED_NODES
+    assert sorted(ROUTE_DESTINATIONS.values()) == sorted(ROUTE_NODES)
+
+    drawn = WORKFLOW_GRAPH.get_graph()
+    node_ids = {node for node in drawn.nodes if not node.startswith("__")}
+    assert node_ids == set(EXPECTED_NODES)
+
+    edges = [(edge.source, edge.target, edge.conditional) for edge in drawn.edges]
+    fixed = sorted((source, target) for source, target, cond in edges if not cond)
+    conditional = sorted((source, target) for source, target, cond in edges if cond)
+    assert fixed == sorted(EXPECTED_FIXED_EDGES)
+    assert conditional == sorted(EXPECTED_CONDITIONAL_EDGES)
+
+
+def test_public_workflow_invocation_uses_compiled_graph(
+    policy, monkeypatch, make_event
+):
+    captured: dict = {}
+    real_invoke = WORKFLOW_GRAPH.invoke
+
+    def spy(state, config=None, **kwargs):
+        result = real_invoke(state, config=config, **kwargs)
+        captured["state"] = result
+        return result
+
+    monkeypatch.setattr(WORKFLOW_GRAPH, "invoke", spy)
+    workflow_store, audit_store = _isolated()
+
+    context = run_workflow(
+        make_event(),
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+
+    assert context.status == "COMPLETED"
+    assert "state" in captured
+    expected_trace = [
+        *EXPECTED_SHARED_NODES,
+        "route_normal_review",
+        "explanation_audit",
+    ]
+    assert [entry["node"] for entry in captured["state"]["graph_trace"]] == expected_trace
+
+
+def test_valid_workflow_executes_shared_nodes_and_selected_route(policy):
+    workflow_store, audit_store = _isolated()
+    state = run_workflow_graph(
+        SCENARIO_D.event,
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+
+    trace = state["graph_trace"]
+    assert [entry["node"] for entry in trace] == [
+        *EXPECTED_SHARED_NODES,
+        "route_tagging",
+        "explanation_audit",
+    ]
+    assert all(entry["status"] == "COMPLETED" for entry in trace)
+    assert all(entry["entered_at"] for entry in trace)
+    assert all(entry["completed_at"] for entry in trace)
+    assert all(entry["duration_ms"] >= 0 for entry in trace)
+    assert all(entry["summary"] for entry in trace)
+
+
+def test_graph_state_preserves_run_scoped_context(policy):
+    workflow_store, audit_store = _isolated()
+    state = run_workflow_graph(
+        SCENARIO_D.event,
+        policy=policy,
+        scenario_id="D_SIMULTANEOUS_FINDINGS",
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+
+    assert state["workflow_id"].startswith("WF-")
+    assert state["scenario_id"] == "D_SIMULTANEOUS_FINDINGS"
+    assert state["cost_event"] == SCENARIO_D.event
+    assert state["validated_event"] is not None
+    assert state["validation_result"] is not None
+    assert state["validation_result"].is_valid is True
+    assert state["variance_metrics"] is not None
+    assert state["ownership_status"] is not None
+    assert state["budget_flags"] is not None
+    assert state["change_context"]
+    assert [trace.agent for trace in state["agent_outputs"]] == FIVE_AGENTS
+    assert [trace.step for trace in state["agent_outputs"]] == [1, 2, 3, 4, 5]
+    assert state["final_recommendation"] is not None
+    assert state["explanation"] is not None
+    assert state["audit_reference"] == f"AUD-{state['workflow_id']}"
+    assert state["errors"] == []
+    assert state["status"] == "COMPLETED"
+    assert state["submitted_at"] is not None
+    assert state["completed_at"] is not None
+    assert state["route_selection"] is not None
+    assert state["route_selection"]["route"] == "tagging_path"
+
+
+def test_scenario_d_matches_phase_1_deterministic_output(policy):
+    workflow_store, audit_store = _isolated()
+    context = run_scenario(
+        "D_SIMULTANEOUS_FINDINGS",
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+
+    assert context is not None
+    decision = context.final_recommendation
+    assert decision is not None
+    assert decision.decision_status == "RECOMMENDED"
+    assert decision.actions == [
+        "TAGGING_FIX",
+        "BUDGET_ESCALATION",
+        "INVESTIGATE_SPIKE",
+    ]
+    assert decision.triggered_rules == [
+        "R01_OWNER_MISSING",
+        "R02_REQUIRED_TAGS_MISSING",
+        "R03_BUDGET_THRESHOLD_BREACH",
+        "R04_LARGE_UNEXPLAINED_VARIANCE",
+    ]
+    assert decision.priority == "HIGH"
+    assert decision.score == 95
+    assert decision.reasons == [
+        "R01_OWNER_MISSING: No owner is recorded for res-legacy-report-02, so no "
+        "accountable team can review this cost finding.",
+        "R02_REQUIRED_TAGS_MISSING: Required cost-allocation tags are missing: "
+        "team, cost_center.",
+        "R03_BUDGET_THRESHOLD_BREACH: Current spend 46,000.00 USD exceeds the "
+        "budget of 30,000.00 USD by 16,000.00 USD (153.33% of budget).",
+        "R04_LARGE_UNEXPLAINED_VARIANCE: Cost increased +130.00% (26,000.00 USD) "
+        "above baseline and no approved planned change is recorded. The "
+        "large-variance band starts at 50.00%.",
+    ]
+    assert [(item.source_agent, item.metric, item.value) for item in decision.evidence] == [
+        ("Variance Agent", "Baseline cost", "20,000.00 USD"),
+        ("Variance Agent", "Current cost", "46,000.00 USD"),
+        ("Variance Agent", "Absolute variance", "26,000.00 USD"),
+        ("Variance Agent", "Percentage variance", "+130.00%"),
+        ("Ownership & Tagging Agent", "Owner", "missing"),
+        ("Ownership & Tagging Agent", "Required tags", "missing team, cost_center"),
+        ("Budget & Change Agent", "Budget threshold", "30,000.00 USD"),
+        ("Budget & Change Agent", "Budget utilisation", "153.33%"),
+        ("Budget & Change Agent", "Planned change", "none"),
+    ]
+    assert [trace.agent for trace in context.agent_outputs] == FIVE_AGENTS
+    assert [trace.status for trace in context.agent_outputs] == ["COMPLETED"] * 5
+    assert context.explanation is not None
+    assert context.explanation.headline == (
+        "3 recommendations for res-legacy-report-02: "
+        "TAGGING_FIX, BUDGET_ESCALATION, INVESTIGATE_SPIKE."
+    )
+
+
+def test_invalid_input_preserves_skip_and_finalize_behavior(policy, make_event):
+    workflow_store, audit_store = _isolated()
+    state = run_workflow_graph(
+        make_event(baseline_cost=0),
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+
+    assert state["status"] == "INVALID_INPUT"
+    assert _statuses(state) == {
+        "context": "COMPLETED",
+        "cost_intake": "COMPLETED",
+        "variance": "SKIPPED",
+        "ownership_tagging": "SKIPPED",
+        "budget_change": "SKIPPED",
+        "finops_decision": "COMPLETED",
+        "route_input_rejected": "COMPLETED",
+        "explanation_audit": "COMPLETED",
+    }
+    assert [entry["node"] for entry in state["graph_trace"]] == [
+        *EXPECTED_SHARED_NODES,
+        "route_input_rejected",
+        "explanation_audit",
+    ]
+    assert state["variance_metrics"] is None
+    assert state["ownership_status"] is None
+    assert state["budget_flags"] is None
+    assert [trace.agent for trace in state["agent_outputs"]] == [
+        "Cost Intake Agent",
+        "FinOps Decision Agent",
+    ]
+    assert state["final_recommendation"] is not None
+    assert state["final_recommendation"].decision_status == "INVALID_INPUT"
+    assert state["final_recommendation"].actions == []
+    assert any("baseline_cost" in error for error in state["errors"])
+    assert state["explanation"] is not None
+    assert workflow_store.get(state["workflow_id"]) is not None
+    record = audit_store.get(state["audit_reference"])
+    assert record is not None
+    assert record.fallback_status == "INPUT_REJECTED"
+    assert record.status == "INVALID_INPUT"
+
+
+def test_domain_agent_failure_keeps_failed_incomplete_and_finalizes(
+    policy, make_event, monkeypatch
+):
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated variance failure")
+
+    monkeypatch.setattr(workflow_graph, "run_variance_analysis", boom)
+    workflow_store, audit_store = _isolated()
+    state = run_workflow_graph(
+        make_event(),
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+
+    assert state["status"] == "FAILED"
+    statuses = _statuses(state)
+    assert statuses["variance"] == "FAILED"
+    assert statuses["ownership_tagging"] == "COMPLETED"
+    assert statuses["budget_change"] == "COMPLETED"
+    assert statuses["finops_decision"] == "COMPLETED"
+    assert statuses["route_workflow_incomplete"] == "COMPLETED"
+    assert statuses["explanation_audit"] == "COMPLETED"
+    assert any("Variance Agent failed" in error for error in state["errors"])
+    assert any("R90_WORKFLOW_INCOMPLETE" in error for error in state["errors"])
+    failed = [trace for trace in state["agent_outputs"] if trace.status == "FAILED"]
+    assert len(failed) == 1
+    assert failed[0].agent == "Variance Agent"
+    assert state["final_recommendation"] is not None
+    assert state["final_recommendation"].decision_status == "INCOMPLETE"
+    assert state["final_recommendation"].actions == []
+    assert state["explanation"] is not None
+    assert workflow_store.get(state["workflow_id"]) is not None
+    record = audit_store.get(state["audit_reference"])
+    assert record is not None
+    assert record.fallback_status == "AGENT_FAILURE"
+    assert record.status == "FAILED"
+    assert record.errors == state["errors"]
+
+
+def test_workflow_and_audit_stores_receive_completed_result(policy):
+    workflow_store, audit_store = _isolated()
+    context = run_workflow(
+        SCENARIO_A.event,
+        policy=policy,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+
+    stored = workflow_store.get(context.workflow_id)
+    assert stored is not None
+    assert stored.model_dump() == context.model_dump()
+    record = audit_store.get(context.audit_reference)
+    assert record is not None
+    assert record.workflow_id == context.workflow_id
+    assert record.agent_sequence == FIVE_AGENTS
+    assert record.final_actions == ["OWNER_REVIEW"]
+    assert record.fallback_status == "NONE"
+
+
+def test_conditional_routing_added_without_llm_rag_vector_db_or_mcp():
+    source = GRAPH_SOURCE.read_text(encoding="utf-8")
+    assert "add_conditional_edges" in source
+    assert "def evaluate_route" in source
+    assert "def route_after_decision" in source
+    assert "MemorySaver" not in source
+    assert "checkpointer" not in source
+
+    drawn = WORKFLOW_GRAPH.get_graph()
+    conditional = [edge for edge in drawn.edges if edge.conditional]
+    assert len(conditional) == len(ROUTE_DESTINATIONS)
+    assert all(edge.source == "finops_decision" for edge in conditional)
+
+    requirements = REQUIREMENTS.read_text(encoding="utf-8").lower()
+    for forbidden in (
+        "openai",
+        "anthropic",
+        "google-generativeai",
+        "langchain-openai",
+        "langchain-google",
+        "chromadb",
+        "faiss",
+        "pinecone",
+        "qdrant",
+        "mcp",
+    ):
+        assert forbidden not in requirements
+</file>
+
 <file path="backend/tests/test_sample_scenarios.py">
 import pytest
 
@@ -2891,122 +3840,6 @@ def test_every_anomaly_has_history_and_scenario():
         assert anomaly.history, anomaly.resource_id
         assert anomaly.scenario_id in SCENARIOS
         assert anomaly.expected_actions == SCENARIOS[anomaly.scenario_id].expected_actions
-</file>
-
-<file path="backend/tests/test_workflow_orchestrator.py">
-import app.services.workflow_graph as workflow_graph
-from app.services.sample_data import SCENARIO_A, SCENARIO_D
-from app.services.stores import AUDIT_STORE, WORKFLOW_STORE
-from app.services.workflow_orchestrator import (
-    run_scenario,
-    run_workflow,
-    summarise,
-)
-
-
-def test_complete_workflow_runs_all_agents(policy):
-    context = run_workflow(SCENARIO_A.event, policy=policy)
-
-    assert context.status == "COMPLETED"
-    assert context.agent_outputs[0].agent == "Cost Intake Agent"
-    assert [trace.agent for trace in context.agent_outputs] == [
-        "Cost Intake Agent",
-        "Variance Agent",
-        "Ownership & Tagging Agent",
-        "Budget & Change Agent",
-        "FinOps Decision Agent",
-    ]
-    assert [trace.step for trace in context.agent_outputs] == [1, 2, 3, 4, 5]
-    assert all(
-        trace.status == "COMPLETED" for trace in context.agent_outputs
-    )
-    assert context.validated_event is not None
-    assert context.variance_metrics is not None
-    assert context.ownership_status is not None
-    assert context.budget_flags is not None
-    assert context.change_context["change_reference"] == "CHG-1042"
-
-
-def test_workflow_generates_explanation_and_audit(policy):
-    context = run_workflow(SCENARIO_A.event, policy=policy)
-
-    assert context.explanation is not None
-    assert "res-prod-api-01" in context.explanation.headline
-    assert context.explanation.evidence
-    assert context.audit_reference == f"AUD-{context.workflow_id}"
-    assert AUDIT_STORE.get(context.audit_reference) is not None
-    assert WORKFLOW_STORE.get(context.workflow_id) is not None
-    assert context.completed_at is not None
-
-
-def test_invalid_input_stops_after_intake(policy, make_event):
-    context = run_workflow(make_event(baseline_cost=0), policy=policy)
-
-    assert context.status == "INVALID_INPUT"
-    assert len(context.agent_outputs) == 2  # intake + decision agent
-    assert context.agent_outputs[0].status == "COMPLETED"
-    assert context.variance_metrics is None
-    assert context.final_recommendation is not None
-    assert context.final_recommendation.decision_status == "INVALID_INPUT"
-    assert context.audit_reference is not None
-    record = AUDIT_STORE.get(context.audit_reference)
-    assert record is not None
-    assert record.fallback_status == "INPUT_REJECTED"
-
-
-def test_agent_failure_is_recorded(policy, make_event, monkeypatch):
-    def boom(*args, **kwargs):
-        raise RuntimeError("simulated variance failure")
-
-    monkeypatch.setattr(workflow_graph, "run_variance_analysis", boom)
-    context = run_workflow(make_event(), policy=policy)
-
-    assert context.status == "FAILED"
-    assert any("Variance Agent failed" in error for error in context.errors)
-    failed = [trace for trace in context.agent_outputs if trace.status == "FAILED"]
-    assert len(failed) == 1
-    assert context.final_recommendation is not None
-    assert context.final_recommendation.decision_status == "INCOMPLETE"
-    record = AUDIT_STORE.get(context.audit_reference)
-    assert record is not None
-    assert record.fallback_status == "AGENT_FAILURE"
-
-
-def test_orchestration_is_deterministic(policy):
-    first = run_workflow(SCENARIO_D.event, policy=policy)
-    second = run_workflow(SCENARIO_D.event, policy=policy)
-
-    assert first.final_recommendation is not None
-    assert second.final_recommendation is not None
-    assert first.final_recommendation.model_dump() == second.final_recommendation.model_dump()
-    assert first.workflow_id != second.workflow_id
-
-
-def test_run_scenario_uses_seeded_data(policy):
-    context = run_scenario("B_UNEXPLAINED_SPIKE", policy=policy)
-
-    assert context is not None
-    assert context.scenario_id == "B_UNEXPLAINED_SPIKE"
-    assert context.final_recommendation is not None
-    assert context.final_recommendation.actions == ["INVESTIGATE_SPIKE"]
-
-
-def test_run_unknown_scenario_returns_none():
-    assert run_scenario("DOES_NOT_EXIST") is None
-
-
-def test_summary_view(policy):
-    context = run_workflow(SCENARIO_D.event, policy=policy)
-    summary = summarise(context)
-
-    assert summary.workflow_id == context.workflow_id
-    assert summary.status == "COMPLETED"
-    assert summary.actions == [
-        "TAGGING_FIX",
-        "BUDGET_ESCALATION",
-        "INVESTIGATE_SPIKE",
-    ]
-    assert summary.audit_reference == context.audit_reference
 </file>
 
 <file path="backend/.dockerignore">
@@ -5068,6 +5901,90 @@ def build_context(
     )
 </file>
 
+<file path="backend/app/services/workflow_orchestrator.py">
+"""Workflow adapter for AA014 (LangGraph orchestration, Phases 2.1 and 2.2).
+
+Sequence (Product Bible section 14, implemented as a LangGraph StateGraph in
+``app.services.workflow_graph``):
+
+business input -> context -> Cost Intake Agent -> Variance Agent ->
+Ownership & Tagging Agent -> Budget & Change Agent -> FinOps Decision Agent ->
+deterministic route (Phase 2.2) -> explanation -> audit.
+
+This module keeps the existing public adapters (``run_workflow``,
+``run_scenario``, ``summarise``). Sequencing, node guards, deterministic
+routing and graph trace live in the compiled graph; business logic stays in
+the agents.
+"""
+
+from __future__ import annotations
+
+from app.config import FinOpsPolicy, get_policy
+from app.models.catalog import WorkflowSummary
+from app.models.cost_event import CostEvent
+from app.models.workflow_context import WorkflowContext
+from app.services.sample_data import get_scenario
+from app.services.stores import AUDIT_STORE, WORKFLOW_STORE, AuditStore, WorkflowStore
+from app.services.workflow_graph import context_from_state, run_workflow_graph
+
+
+def run_workflow(
+    event: CostEvent,
+    *,
+    policy: FinOpsPolicy | None = None,
+    scenario_id: str | None = None,
+    workflow_store: WorkflowStore | None = None,
+    audit_store: AuditStore | None = None,
+) -> WorkflowContext:
+    """Execute one complete workflow through the compiled LangGraph graph."""
+    final_state = run_workflow_graph(
+        event,
+        policy=policy or get_policy(),
+        scenario_id=scenario_id,
+        workflow_store=workflow_store or WORKFLOW_STORE,
+        audit_store=audit_store or AUDIT_STORE,
+    )
+    return context_from_state(final_state)
+
+
+def run_scenario(
+    scenario_id: str,
+    *,
+    policy: FinOpsPolicy | None = None,
+    workflow_store: WorkflowStore | None = None,
+    audit_store: AuditStore | None = None,
+) -> WorkflowContext | None:
+    """Run one of the seeded sample scenarios. Returns None if it is unknown."""
+    scenario = get_scenario(scenario_id)
+    if scenario is None:
+        return None
+    return run_workflow(
+        scenario.event,
+        policy=policy,
+        scenario_id=scenario.scenario_id,
+        workflow_store=workflow_store,
+        audit_store=audit_store,
+    )
+
+
+def summarise(context: WorkflowContext) -> WorkflowSummary:
+    decision = context.final_recommendation
+    return WorkflowSummary(
+        workflow_id=context.workflow_id,
+        scenario_id=context.scenario_id,
+        resource_id=context.cost_event.resource_id,
+        resource_name=context.cost_event.resource_name,
+        status=context.status,
+        decision_status=decision.decision_status if decision else None,
+        actions=decision.actions if decision else [],
+        priority=decision.priority if decision else None,
+        triggered_rules=decision.triggered_rules if decision else [],
+        submitted_at=context.submitted_at,
+        completed_at=context.completed_at,
+        audit_reference=context.audit_reference,
+    )
+</file>
+
 <file path="backend/tests/test_budget_change.py">
 from app.agents.budget_change_agent import build_change_context, run_budget_change_check
 
@@ -5727,15 +6644,120 @@ def test_invalid_threshold_order_is_rejected():
         FinOpsPolicy(medium_variance_percent=50, high_variance_percent=10)
 </file>
 
-<file path="backend/requirements.txt">
-# AA014 Cloud Cost Anomaly Review Intelligence - backend dependencies
-fastapi>=0.115,<1.0
-uvicorn[standard]>=0.30,<1.0
-pydantic>=2.9,<3.0
-httpx>=0.27,<1.0
-pytest>=8.0,<9.0
-# Phase 2.1: linear workflow orchestration (no LLM, routing or memory).
-langgraph>=1.0,<2.0
+<file path="backend/tests/test_workflow_orchestrator.py">
+import app.services.workflow_graph as workflow_graph
+from app.services.sample_data import SCENARIO_A, SCENARIO_D
+from app.services.stores import AUDIT_STORE, WORKFLOW_STORE
+from app.services.workflow_orchestrator import (
+    run_scenario,
+    run_workflow,
+    summarise,
+)
+
+
+def test_complete_workflow_runs_all_agents(policy):
+    context = run_workflow(SCENARIO_A.event, policy=policy)
+
+    assert context.status == "COMPLETED"
+    assert context.agent_outputs[0].agent == "Cost Intake Agent"
+    assert [trace.agent for trace in context.agent_outputs] == [
+        "Cost Intake Agent",
+        "Variance Agent",
+        "Ownership & Tagging Agent",
+        "Budget & Change Agent",
+        "FinOps Decision Agent",
+    ]
+    assert [trace.step for trace in context.agent_outputs] == [1, 2, 3, 4, 5]
+    assert all(
+        trace.status == "COMPLETED" for trace in context.agent_outputs
+    )
+    assert context.validated_event is not None
+    assert context.variance_metrics is not None
+    assert context.ownership_status is not None
+    assert context.budget_flags is not None
+    assert context.change_context["change_reference"] == "CHG-1042"
+
+
+def test_workflow_generates_explanation_and_audit(policy):
+    context = run_workflow(SCENARIO_A.event, policy=policy)
+
+    assert context.explanation is not None
+    assert "res-prod-api-01" in context.explanation.headline
+    assert context.explanation.evidence
+    assert context.audit_reference == f"AUD-{context.workflow_id}"
+    assert AUDIT_STORE.get(context.audit_reference) is not None
+    assert WORKFLOW_STORE.get(context.workflow_id) is not None
+    assert context.completed_at is not None
+
+
+def test_invalid_input_stops_after_intake(policy, make_event):
+    context = run_workflow(make_event(baseline_cost=0), policy=policy)
+
+    assert context.status == "INVALID_INPUT"
+    assert len(context.agent_outputs) == 2  # intake + decision agent
+    assert context.agent_outputs[0].status == "COMPLETED"
+    assert context.variance_metrics is None
+    assert context.final_recommendation is not None
+    assert context.final_recommendation.decision_status == "INVALID_INPUT"
+    assert context.audit_reference is not None
+    record = AUDIT_STORE.get(context.audit_reference)
+    assert record is not None
+    assert record.fallback_status == "INPUT_REJECTED"
+
+
+def test_agent_failure_is_recorded(policy, make_event, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated variance failure")
+
+    monkeypatch.setattr(workflow_graph, "run_variance_analysis", boom)
+    context = run_workflow(make_event(), policy=policy)
+
+    assert context.status == "FAILED"
+    assert any("Variance Agent failed" in error for error in context.errors)
+    failed = [trace for trace in context.agent_outputs if trace.status == "FAILED"]
+    assert len(failed) == 1
+    assert context.final_recommendation is not None
+    assert context.final_recommendation.decision_status == "INCOMPLETE"
+    record = AUDIT_STORE.get(context.audit_reference)
+    assert record is not None
+    assert record.fallback_status == "AGENT_FAILURE"
+
+
+def test_orchestration_is_deterministic(policy):
+    first = run_workflow(SCENARIO_D.event, policy=policy)
+    second = run_workflow(SCENARIO_D.event, policy=policy)
+
+    assert first.final_recommendation is not None
+    assert second.final_recommendation is not None
+    assert first.final_recommendation.model_dump() == second.final_recommendation.model_dump()
+    assert first.workflow_id != second.workflow_id
+
+
+def test_run_scenario_uses_seeded_data(policy):
+    context = run_scenario("B_UNEXPLAINED_SPIKE", policy=policy)
+
+    assert context is not None
+    assert context.scenario_id == "B_UNEXPLAINED_SPIKE"
+    assert context.final_recommendation is not None
+    assert context.final_recommendation.actions == ["INVESTIGATE_SPIKE"]
+
+
+def test_run_unknown_scenario_returns_none():
+    assert run_scenario("DOES_NOT_EXIST") is None
+
+
+def test_summary_view(policy):
+    context = run_workflow(SCENARIO_D.event, policy=policy)
+    summary = summarise(context)
+
+    assert summary.workflow_id == context.workflow_id
+    assert summary.status == "COMPLETED"
+    assert summary.actions == [
+        "TAGGING_FIX",
+        "BUDGET_ESCALATION",
+        "INVESTIGATE_SPIKE",
+    ]
+    assert summary.audit_reference == context.audit_reference
 </file>
 
 <file path="frontend/src/components/AnomalyDetail.tsx">
@@ -7523,6 +8545,17 @@ services:
         value: environment,team,cost_center
 </file>
 
+<file path="backend/requirements.txt">
+# AA014 Cloud Cost Anomaly Review Intelligence - backend dependencies
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+pydantic>=2.9,<3.0
+httpx>=0.27,<1.0
+pytest>=8.0,<9.0
+# Phase 2.1/2.2: LangGraph workflow orchestration with deterministic routing.
+langgraph>=1.0,<2.0
+</file>
+
 <file path="frontend/src/styles.css">
 :root {
   --bg: #f4f6fa;
@@ -8539,8 +9572,11 @@ and local validation) and Phase 1.4 (cloud deployment on Render and Vercel).
 Phase 1.4 passed with documented limitations.
 
 Phase 2.1 is complete: the sequential workflow orchestration now runs as a
-fixed linear LangGraph `StateGraph`. The agents, deterministic rules, API
-contracts and frontend stay unchanged.
+LangGraph `StateGraph`. Phase 2.2 is complete: after the FinOps Decision Agent
+the graph selects one deterministic route from existing Product Bible
+conditions, and every route converges on the shared explanation and audit
+node. The agents, deterministic rules, API contracts and frontend stay
+unchanged.
 
 A cost snapshot enters the system, five domain agents produce structured
 findings, a deterministic decision engine evaluates every business rule, and
@@ -8555,19 +9591,22 @@ Business input (cost snapshot)
   -> Ownership & Tagging Agent (owner + required cost-allocation tags)
   -> Budget & Change Agent (budget breach + planned-change context)
   -> FinOps Decision Agent (deterministic rules, all actions kept)
-  -> Explanation + Audit node
+  -> Deterministic route (Phase 2.2: input rejected, incomplete, tagging,
+     escalation, investigation or normal review)
+  -> Explanation + Audit node (shared by every route)
   -> React UI
 ```
 
-In Phase 2.1 these steps are LangGraph nodes in one compiled linear graph. See
-"LangGraph orchestration (Phase 2.1)".
+In Phase 2.1 and Phase 2.2 these steps are LangGraph nodes in one compiled
+graph. See "LangGraph orchestration (Phase 2.1)" and "Conditional routing
+(Phase 2.2)".
 
 ## Stack
 
 - Backend: Python 3.11+, FastAPI, Pydantic v2, pytest, LangGraph (`langgraph>=1.0,<2.0`)
 - Frontend: React 18, Vite 5, TypeScript
 - Storage: in-memory workflow and audit stores (MVP only)
-- Orchestration: LangGraph fixed linear `StateGraph` (no conditional edges)
+- Orchestration: LangGraph `StateGraph` with deterministic conditional routing
 - No LLM, no RAG, no vector store, no MCP, no persistent memory, no cloud billing integration
 
 ## Setup
@@ -8594,7 +9633,7 @@ cd backend
 - Swagger: http://127.0.0.1:8000/docs
 - Health: http://127.0.0.1:8000/health
 
-Run the tests (112 tests):
+Run the tests (135 tests):
 
 ```bash
 cd backend
@@ -8797,8 +9836,8 @@ The browser validation used Chromium. The page showed "API connected", and the
 browser console and network log showed no errors.
 
 The backend test count was 96 at Phase 1.3. It was 102 after the six CORS
-origin tests were added in Phase 1.4. It is 112 after the ten Phase 2.1
-LangGraph orchestration tests were added.
+origin tests were added in Phase 1.4. It is 135 after the ten Phase 2.1
+LangGraph orchestration tests and the 23 Phase 2.2 routing tests were added.
 
 Not covered by this validation: custom cost event form submission through the
 browser, other browsers, concurrent requests, and overriding the policy
@@ -9008,6 +10047,8 @@ logic is unchanged.
 
 ### Graph
 
+Phase 2.1 used this fixed linear path:
+
 ```text
 START
   -> context
@@ -9020,9 +10061,10 @@ START
   -> END
 ```
 
-The graph uses explicit `add_node()` calls and fixed `add_edge()` calls only.
-There are no conditional edges, routing functions, LLM calls, RAG, vector
-database, MCP or persistence.
+Phase 2.2 adds one conditional edge after `finops_decision`. The current graph
+is shown in "Conditional routing (Phase 2.2)". The graph uses explicit
+`add_node()` calls, fixed `add_edge()` calls and one `add_conditional_edges()`
+call. There are no LLM calls, RAG, vector database, MCP or persistence.
 
 ### Graph state
 
@@ -9031,8 +10073,9 @@ the run-scoped shared workflow context fields: `workflow_id`, `scenario_id`,
 `cost_event`, `validated_event`, `validation_result`, `variance_metrics`,
 `ownership_status`, `budget_flags`, `change_context`, `agent_outputs`,
 `final_recommendation`, `explanation`, `audit_reference`, `errors`, `status`,
-`submitted_at` and `completed_at`. It adds one internal `graph_trace` list for
-node bookkeeping. The state is not persistent memory.
+`submitted_at` and `completed_at`. It adds internal `graph_trace` and
+`route_selection` fields for graph bookkeeping. The state is not persistent
+memory.
 
 `agent_outputs`, `errors` and `graph_trace` use additive reducers, so a node
 update appends to earlier entries and never discards an earlier trace or
@@ -9049,21 +10092,23 @@ logic.
   trace entry. Later domain nodes and the `finops_decision` node still run.
   The decision returns the existing `INCOMPLETE` result, and explanation,
   audit and workflow storage complete with the existing fallback status.
-- Node guards use the linear path only; they do not change the edges.
+- Node guards are unchanged by Phase 2.2; a route node only records the
+  selected route and the route trace.
 
 ### Traceability
 
 Each node appends one `graph_trace` entry to graph state with a stable node
 identifier (`context`, `cost_intake`, `variance`, `ownership_tagging`,
-`budget_change`, `finops_decision`, `explanation_audit`), entry timestamp,
-completion timestamp, status (`COMPLETED`, `SKIPPED` or `FAILED`), short
-summary and duration in milliseconds. Each node also logs `node_enter` and
-`node_exit` lines through the `app.services.workflow_graph` logger.
+`budget_change`, `finops_decision`, the selected route node and
+`explanation_audit`), entry timestamp, completion timestamp, status
+(`COMPLETED`, `SKIPPED` or `FAILED`), short summary and duration in
+milliseconds. Each node also logs `node_enter` and `node_exit` lines through
+the `app.services.workflow_graph` logger.
 
-The `graph_trace` is internal graph bookkeeping. It is not added to
-`WorkflowContext`, `AgentTrace`, API responses or the frontend, so the Workflow
-Console keeps the same five-agent execution sequence, and internal nodes are
-not shown as business agents.
+The `graph_trace` and `route_selection` are internal graph bookkeeping. They
+are not added to `WorkflowContext`, `AgentTrace`, API responses or the
+frontend, so the Workflow Console keeps the same five-agent execution
+sequence, and internal nodes are not shown as business agents.
 
 ### Compatibility
 
@@ -9072,6 +10117,106 @@ not shown as business agents.
 - All API paths, response models, HTTP status codes, stores, rules, scores,
   priorities, evidence, explanations and audit records are unchanged.
 - The frontend is unchanged and still shows the five-agent sequence.
+
+## Conditional routing (Phase 2.2)
+
+Phase 2.2 adds meaningful deterministic conditional routing. The Product Bible
+section 20 names the future routing opportunity (TAG_GAP, BUDGET_BREACH,
+LARGE_UNEXPLAINED, EXPLAINED), and existing outcomes add invalid input and an
+incomplete workflow. The graph routes only after the FinOps Decision Agent has
+evaluated every rule, so routing consumes the existing deterministic result.
+It never replaces a rule, never suppresses a finding and never skips required
+business evaluation. All routes converge on the shared `explanation_audit`
+node.
+
+### Route table
+
+| Route name | Product Bible condition | State fields inspected | Deterministic test | Destination node | Expected outcome |
+|---|---|---|---|---|---|
+| `input_rejected` | Invalid input (validation failure; R00_INPUT_VALIDATION_FAILED) | `final_recommendation.decision_status`, `validation_result.errors` | `decision_status == "INVALID_INPUT"` | `route_input_rejected` | Input rejected; decision stays `INVALID_INPUT`; explanation and audit still run |
+| `workflow_incomplete` | Incomplete workflow or agent failure (R90_WORKFLOW_INCOMPLETE) | `final_recommendation` (`None` or status), `validated_event`, `variance_metrics`, `ownership_status`, `budget_flags` | decision is `None` or `decision_status == "INCOMPLETE"` | `route_workflow_incomplete` | No recommendation from incomplete output; explanation and audit still run |
+| `tagging_path` | TAG_GAP (section 20; missing owner/tag gives TAGGING_FIX, section 12) | `final_recommendation.actions`, `ownership_status.missing_metadata` | `decision_status == "RECOMMENDED"` and `"TAGGING_FIX" in actions` | `route_tagging` | Tagging path; all triggered actions stay in the decision |
+| `escalation_path` | BUDGET_BREACH (section 20; budget threshold breach gives BUDGET_ESCALATION) | `final_recommendation.actions`, `budget_flags` | `decision_status == "RECOMMENDED"` and `"BUDGET_ESCALATION" in actions` | `route_escalation` | Escalation path; all triggered actions stay in the decision |
+| `investigation_path` | LARGE_UNEXPLAINED (section 20; large unexplained variance gives INVESTIGATE_SPIKE) | `final_recommendation.actions`, `variance_metrics` | `decision_status == "RECOMMENDED"` and `"INVESTIGATE_SPIKE" in actions` | `route_investigation` | Investigation path; all triggered actions stay in the decision |
+| `normal_review_path` | EXPLAINED to normal review (section 20), plus moderate OWNER_REVIEW and NO_ACTION | `final_recommendation.actions`, `budget_flags.planned_change` | `decision_status == "RECOMMENDED"` and none of the three actions above apply | `route_normal_review` | Normal review path; owner review or no action |
+
+When several findings apply at the same time, the route uses a fixed
+precedence that follows the existing reporting order `ACTION_ORDER` and section
+13 of the Product Bible (metadata and budget hard rules first): `TAGGING_FIX`,
+then `BUDGET_ESCALATION`, then `INVESTIGATE_SPIKE`, then normal review. For
+scenario D the selected route is `tagging_path`, and the decision still returns
+`[TAGGING_FIX, BUDGET_ESCALATION, INVESTIGATE_SPIKE]` with rules R01 to R04,
+priority `HIGH` and score `95`.
+
+### Updated graph
+
+```text
+START
+  -> context
+  -> cost_intake
+  -> variance
+  -> ownership_tagging
+  -> budget_change
+  -> finops_decision
+  -> route_after_decision (conditional edge)
+       -> route_input_rejected       -> explanation_audit -> END
+       -> route_workflow_incomplete  -> explanation_audit -> END
+       -> route_tagging              -> explanation_audit -> END
+       -> route_escalation           -> explanation_audit -> END
+       -> route_investigation        -> explanation_audit -> END
+       -> route_normal_review        -> explanation_audit -> END
+```
+
+### Implementation and traceability
+
+- `evaluate_route(state)` in `backend/app/services/workflow_graph.py` is the
+  separately testable deterministic routing test. It returns the condition,
+  route, destination node and a short grounded reason.
+- `route_after_decision(state)` is the conditional-edge router. It calls
+  `evaluate_route()` and logs `route_evaluated` and `route_selected` through
+  the `app.services.workflow_graph` logger.
+- `build_workflow_graph()` registers the six route nodes and one
+  `add_conditional_edges(finops_decision, route_after_decision, ...)` call.
+  Each route node has one fixed edge to `explanation_audit`.
+- The selected route is stored in graph state as `route_selection`
+  (`condition`, `route`, `destination`, `reason`). The route node adds one
+  `graph_trace` entry whose summary states the route, condition and reason.
+  The trace also shows the node entry/completion time, status and duration.
+- Route data is graph bookkeeping only. It is not added to `WorkflowContext`,
+  the API response, the audit record or the frontend. The existing in-memory
+  audit record and explanation behaviour are unchanged, and no route data is
+  claimed to be persisted.
+- Route nodes are not business agents. `agent_outputs` keeps the same
+  five-agent sequence and steps 1 to 5.
+
+### Scenarios validated
+
+| Scenario | Route | Result |
+|---|---|---|
+| A_EXPECTED_GROWTH | `normal_review_path` | OWNER_REVIEW (R06), priority MEDIUM, score 45 |
+| B_UNEXPLAINED_SPIKE | `investigation_path` | INVESTIGATE_SPIKE (R04), priority HIGH, score 75 |
+| C_BUDGET_BREACH | `escalation_path` | BUDGET_ESCALATION (R03), priority HIGH, score 15 |
+| D_SIMULTANEOUS_FINDINGS | `tagging_path` | TAGGING_FIX, BUDGET_ESCALATION, INVESTIGATE_SPIKE (R01 to R04), priority HIGH, score 95 |
+| E_NO_ACTION | `normal_review_path` | NO_ACTION (R07) |
+| F_MODERATE_UNEXPLAINED | `normal_review_path` | OWNER_REVIEW (R05) |
+| Invalid input | `input_rejected` | INVALID_INPUT, no actions |
+| Agent or decision failure | `workflow_incomplete` | INCOMPLETE or no recommendation, no actions |
+
+The Phase 2.2 tests also check route precedence for combined actions, the
+variance band boundary (exactly 50% and 49%), the budget boundary (strictly
+above budget and exactly at budget), owner and tag gaps, route logs, workflow
+store isolation and the unchanged API response contract. The deterministic
+outputs for all seeded scenarios, invalid input and agent failure were
+compared with the Phase 2.1 output and stayed identical.
+
+### Limitations
+
+- Routing happens after the full deterministic evaluation. The graph does not
+  short-circuit early, because that could drop simultaneous findings.
+- Route data is in graph state and structured logs only. It is not shown in
+  the browser UI or stored in the in-memory audit record, to keep the existing
+  API, audit and frontend contracts unchanged.
+- Routing is deterministic only. No LLM, RAG, vector database or MCP is used.
 
 ## API endpoints
 
@@ -9262,14 +10407,14 @@ backend/
     models/                    cost event, agent outputs, context, explanation, audit, catalogue
     services/
       context_builder.py       run-scoped WorkflowContext
-      workflow_graph.py        LangGraph StateGraph nodes, state, trace, guards
+      workflow_graph.py        LangGraph StateGraph nodes, routes, state, trace, guards
       workflow_orchestrator.py public adapters (run_workflow, run_scenario)
       explanation_service.py   grounded explanation
       evidence.py              evidence from agent outputs
       audit_service.py         audit record builder
       stores.py                in-memory workflow and audit stores
       sample_data.py           seeded anomalies and scenarios
-  tests/                       112 pytest tests (including CORS and LangGraph tests)
+  tests/                       135 pytest tests (including CORS and LangGraph routing tests)
   requirements.txt
 frontend/
   Dockerfile                   Node 22 build stage + nginx runtime stage
@@ -9358,12 +10503,13 @@ decisions are documented in code:
   financial forecasts.
 - The MVP does not model currency conversion, credits, discounts or commitment
   accounting.
-- Phase 2.1 uses a fixed linear LangGraph path only. Conditional routing
-  (Phase 2.2) and controlled LLM summaries (Phase 2.3) are not implemented.
-- The graph trace is kept in graph state and structured logs only. It is not
-  stored in the workflow store, the audit record or an observability platform.
-- Future phases (conditional routing, controlled LLM summaries) are out of scope
-  for Phase 1.1 to Phase 1.4 and Phase 2.1.
+- Phase 2.2 adds deterministic conditional routing only. Controlled LLM
+  summaries (Phase 2.3) are not implemented.
+- The graph trace and route selection are kept in graph state and structured
+  logs only. They are not stored in the workflow store, the audit record or an
+  observability platform.
+- Controlled LLM summaries (Phase 2.3) are out of scope for Phase 1.1 to
+  Phase 1.4, Phase 2.1 and Phase 2.2.
 </file>
 
 </files>

@@ -7,8 +7,11 @@ and local validation) and Phase 1.4 (cloud deployment on Render and Vercel).
 Phase 1.4 passed with documented limitations.
 
 Phase 2.1 is complete: the sequential workflow orchestration now runs as a
-fixed linear LangGraph `StateGraph`. The agents, deterministic rules, API
-contracts and frontend stay unchanged.
+LangGraph `StateGraph`. Phase 2.2 is complete: after the FinOps Decision Agent
+the graph selects one deterministic route from existing Product Bible
+conditions, and every route converges on the shared explanation and audit
+node. The agents, deterministic rules, API contracts and frontend stay
+unchanged.
 
 A cost snapshot enters the system, five domain agents produce structured
 findings, a deterministic decision engine evaluates every business rule, and
@@ -23,19 +26,22 @@ Business input (cost snapshot)
   -> Ownership & Tagging Agent (owner + required cost-allocation tags)
   -> Budget & Change Agent (budget breach + planned-change context)
   -> FinOps Decision Agent (deterministic rules, all actions kept)
-  -> Explanation + Audit node
+  -> Deterministic route (Phase 2.2: input rejected, incomplete, tagging,
+     escalation, investigation or normal review)
+  -> Explanation + Audit node (shared by every route)
   -> React UI
 ```
 
-In Phase 2.1 these steps are LangGraph nodes in one compiled linear graph. See
-"LangGraph orchestration (Phase 2.1)".
+In Phase 2.1 and Phase 2.2 these steps are LangGraph nodes in one compiled
+graph. See "LangGraph orchestration (Phase 2.1)" and "Conditional routing
+(Phase 2.2)".
 
 ## Stack
 
 - Backend: Python 3.11+, FastAPI, Pydantic v2, pytest, LangGraph (`langgraph>=1.0,<2.0`)
 - Frontend: React 18, Vite 5, TypeScript
 - Storage: in-memory workflow and audit stores (MVP only)
-- Orchestration: LangGraph fixed linear `StateGraph` (no conditional edges)
+- Orchestration: LangGraph `StateGraph` with deterministic conditional routing
 - No LLM, no RAG, no vector store, no MCP, no persistent memory, no cloud billing integration
 
 ## Setup
@@ -62,7 +68,7 @@ cd backend
 - Swagger: http://127.0.0.1:8000/docs
 - Health: http://127.0.0.1:8000/health
 
-Run the tests (112 tests):
+Run the tests (135 tests):
 
 ```bash
 cd backend
@@ -265,8 +271,8 @@ The browser validation used Chromium. The page showed "API connected", and the
 browser console and network log showed no errors.
 
 The backend test count was 96 at Phase 1.3. It was 102 after the six CORS
-origin tests were added in Phase 1.4. It is 112 after the ten Phase 2.1
-LangGraph orchestration tests were added.
+origin tests were added in Phase 1.4. It is 135 after the ten Phase 2.1
+LangGraph orchestration tests and the 23 Phase 2.2 routing tests were added.
 
 Not covered by this validation: custom cost event form submission through the
 browser, other browsers, concurrent requests, and overriding the policy
@@ -476,6 +482,8 @@ logic is unchanged.
 
 ### Graph
 
+Phase 2.1 used this fixed linear path:
+
 ```text
 START
   -> context
@@ -488,9 +496,10 @@ START
   -> END
 ```
 
-The graph uses explicit `add_node()` calls and fixed `add_edge()` calls only.
-There are no conditional edges, routing functions, LLM calls, RAG, vector
-database, MCP or persistence.
+Phase 2.2 adds one conditional edge after `finops_decision`. The current graph
+is shown in "Conditional routing (Phase 2.2)". The graph uses explicit
+`add_node()` calls, fixed `add_edge()` calls and one `add_conditional_edges()`
+call. There are no LLM calls, RAG, vector database, MCP or persistence.
 
 ### Graph state
 
@@ -499,8 +508,9 @@ the run-scoped shared workflow context fields: `workflow_id`, `scenario_id`,
 `cost_event`, `validated_event`, `validation_result`, `variance_metrics`,
 `ownership_status`, `budget_flags`, `change_context`, `agent_outputs`,
 `final_recommendation`, `explanation`, `audit_reference`, `errors`, `status`,
-`submitted_at` and `completed_at`. It adds one internal `graph_trace` list for
-node bookkeeping. The state is not persistent memory.
+`submitted_at` and `completed_at`. It adds internal `graph_trace` and
+`route_selection` fields for graph bookkeeping. The state is not persistent
+memory.
 
 `agent_outputs`, `errors` and `graph_trace` use additive reducers, so a node
 update appends to earlier entries and never discards an earlier trace or
@@ -517,21 +527,23 @@ logic.
   trace entry. Later domain nodes and the `finops_decision` node still run.
   The decision returns the existing `INCOMPLETE` result, and explanation,
   audit and workflow storage complete with the existing fallback status.
-- Node guards use the linear path only; they do not change the edges.
+- Node guards are unchanged by Phase 2.2; a route node only records the
+  selected route and the route trace.
 
 ### Traceability
 
 Each node appends one `graph_trace` entry to graph state with a stable node
 identifier (`context`, `cost_intake`, `variance`, `ownership_tagging`,
-`budget_change`, `finops_decision`, `explanation_audit`), entry timestamp,
-completion timestamp, status (`COMPLETED`, `SKIPPED` or `FAILED`), short
-summary and duration in milliseconds. Each node also logs `node_enter` and
-`node_exit` lines through the `app.services.workflow_graph` logger.
+`budget_change`, `finops_decision`, the selected route node and
+`explanation_audit`), entry timestamp, completion timestamp, status
+(`COMPLETED`, `SKIPPED` or `FAILED`), short summary and duration in
+milliseconds. Each node also logs `node_enter` and `node_exit` lines through
+the `app.services.workflow_graph` logger.
 
-The `graph_trace` is internal graph bookkeeping. It is not added to
-`WorkflowContext`, `AgentTrace`, API responses or the frontend, so the Workflow
-Console keeps the same five-agent execution sequence, and internal nodes are
-not shown as business agents.
+The `graph_trace` and `route_selection` are internal graph bookkeeping. They
+are not added to `WorkflowContext`, `AgentTrace`, API responses or the
+frontend, so the Workflow Console keeps the same five-agent execution
+sequence, and internal nodes are not shown as business agents.
 
 ### Compatibility
 
@@ -540,6 +552,106 @@ not shown as business agents.
 - All API paths, response models, HTTP status codes, stores, rules, scores,
   priorities, evidence, explanations and audit records are unchanged.
 - The frontend is unchanged and still shows the five-agent sequence.
+
+## Conditional routing (Phase 2.2)
+
+Phase 2.2 adds meaningful deterministic conditional routing. The Product Bible
+section 20 names the future routing opportunity (TAG_GAP, BUDGET_BREACH,
+LARGE_UNEXPLAINED, EXPLAINED), and existing outcomes add invalid input and an
+incomplete workflow. The graph routes only after the FinOps Decision Agent has
+evaluated every rule, so routing consumes the existing deterministic result.
+It never replaces a rule, never suppresses a finding and never skips required
+business evaluation. All routes converge on the shared `explanation_audit`
+node.
+
+### Route table
+
+| Route name | Product Bible condition | State fields inspected | Deterministic test | Destination node | Expected outcome |
+|---|---|---|---|---|---|
+| `input_rejected` | Invalid input (validation failure; R00_INPUT_VALIDATION_FAILED) | `final_recommendation.decision_status`, `validation_result.errors` | `decision_status == "INVALID_INPUT"` | `route_input_rejected` | Input rejected; decision stays `INVALID_INPUT`; explanation and audit still run |
+| `workflow_incomplete` | Incomplete workflow or agent failure (R90_WORKFLOW_INCOMPLETE) | `final_recommendation` (`None` or status), `validated_event`, `variance_metrics`, `ownership_status`, `budget_flags` | decision is `None` or `decision_status == "INCOMPLETE"` | `route_workflow_incomplete` | No recommendation from incomplete output; explanation and audit still run |
+| `tagging_path` | TAG_GAP (section 20; missing owner/tag gives TAGGING_FIX, section 12) | `final_recommendation.actions`, `ownership_status.missing_metadata` | `decision_status == "RECOMMENDED"` and `"TAGGING_FIX" in actions` | `route_tagging` | Tagging path; all triggered actions stay in the decision |
+| `escalation_path` | BUDGET_BREACH (section 20; budget threshold breach gives BUDGET_ESCALATION) | `final_recommendation.actions`, `budget_flags` | `decision_status == "RECOMMENDED"` and `"BUDGET_ESCALATION" in actions` | `route_escalation` | Escalation path; all triggered actions stay in the decision |
+| `investigation_path` | LARGE_UNEXPLAINED (section 20; large unexplained variance gives INVESTIGATE_SPIKE) | `final_recommendation.actions`, `variance_metrics` | `decision_status == "RECOMMENDED"` and `"INVESTIGATE_SPIKE" in actions` | `route_investigation` | Investigation path; all triggered actions stay in the decision |
+| `normal_review_path` | EXPLAINED to normal review (section 20), plus moderate OWNER_REVIEW and NO_ACTION | `final_recommendation.actions`, `budget_flags.planned_change` | `decision_status == "RECOMMENDED"` and none of the three actions above apply | `route_normal_review` | Normal review path; owner review or no action |
+
+When several findings apply at the same time, the route uses a fixed
+precedence that follows the existing reporting order `ACTION_ORDER` and section
+13 of the Product Bible (metadata and budget hard rules first): `TAGGING_FIX`,
+then `BUDGET_ESCALATION`, then `INVESTIGATE_SPIKE`, then normal review. For
+scenario D the selected route is `tagging_path`, and the decision still returns
+`[TAGGING_FIX, BUDGET_ESCALATION, INVESTIGATE_SPIKE]` with rules R01 to R04,
+priority `HIGH` and score `95`.
+
+### Updated graph
+
+```text
+START
+  -> context
+  -> cost_intake
+  -> variance
+  -> ownership_tagging
+  -> budget_change
+  -> finops_decision
+  -> route_after_decision (conditional edge)
+       -> route_input_rejected       -> explanation_audit -> END
+       -> route_workflow_incomplete  -> explanation_audit -> END
+       -> route_tagging              -> explanation_audit -> END
+       -> route_escalation           -> explanation_audit -> END
+       -> route_investigation        -> explanation_audit -> END
+       -> route_normal_review        -> explanation_audit -> END
+```
+
+### Implementation and traceability
+
+- `evaluate_route(state)` in `backend/app/services/workflow_graph.py` is the
+  separately testable deterministic routing test. It returns the condition,
+  route, destination node and a short grounded reason.
+- `route_after_decision(state)` is the conditional-edge router. It calls
+  `evaluate_route()` and logs `route_evaluated` and `route_selected` through
+  the `app.services.workflow_graph` logger.
+- `build_workflow_graph()` registers the six route nodes and one
+  `add_conditional_edges(finops_decision, route_after_decision, ...)` call.
+  Each route node has one fixed edge to `explanation_audit`.
+- The selected route is stored in graph state as `route_selection`
+  (`condition`, `route`, `destination`, `reason`). The route node adds one
+  `graph_trace` entry whose summary states the route, condition and reason.
+  The trace also shows the node entry/completion time, status and duration.
+- Route data is graph bookkeeping only. It is not added to `WorkflowContext`,
+  the API response, the audit record or the frontend. The existing in-memory
+  audit record and explanation behaviour are unchanged, and no route data is
+  claimed to be persisted.
+- Route nodes are not business agents. `agent_outputs` keeps the same
+  five-agent sequence and steps 1 to 5.
+
+### Scenarios validated
+
+| Scenario | Route | Result |
+|---|---|---|
+| A_EXPECTED_GROWTH | `normal_review_path` | OWNER_REVIEW (R06), priority MEDIUM, score 45 |
+| B_UNEXPLAINED_SPIKE | `investigation_path` | INVESTIGATE_SPIKE (R04), priority HIGH, score 75 |
+| C_BUDGET_BREACH | `escalation_path` | BUDGET_ESCALATION (R03), priority HIGH, score 15 |
+| D_SIMULTANEOUS_FINDINGS | `tagging_path` | TAGGING_FIX, BUDGET_ESCALATION, INVESTIGATE_SPIKE (R01 to R04), priority HIGH, score 95 |
+| E_NO_ACTION | `normal_review_path` | NO_ACTION (R07) |
+| F_MODERATE_UNEXPLAINED | `normal_review_path` | OWNER_REVIEW (R05) |
+| Invalid input | `input_rejected` | INVALID_INPUT, no actions |
+| Agent or decision failure | `workflow_incomplete` | INCOMPLETE or no recommendation, no actions |
+
+The Phase 2.2 tests also check route precedence for combined actions, the
+variance band boundary (exactly 50% and 49%), the budget boundary (strictly
+above budget and exactly at budget), owner and tag gaps, route logs, workflow
+store isolation and the unchanged API response contract. The deterministic
+outputs for all seeded scenarios, invalid input and agent failure were
+compared with the Phase 2.1 output and stayed identical.
+
+### Limitations
+
+- Routing happens after the full deterministic evaluation. The graph does not
+  short-circuit early, because that could drop simultaneous findings.
+- Route data is in graph state and structured logs only. It is not shown in
+  the browser UI or stored in the in-memory audit record, to keep the existing
+  API, audit and frontend contracts unchanged.
+- Routing is deterministic only. No LLM, RAG, vector database or MCP is used.
 
 ## API endpoints
 
@@ -730,14 +842,14 @@ backend/
     models/                    cost event, agent outputs, context, explanation, audit, catalogue
     services/
       context_builder.py       run-scoped WorkflowContext
-      workflow_graph.py        LangGraph StateGraph nodes, state, trace, guards
+      workflow_graph.py        LangGraph StateGraph nodes, routes, state, trace, guards
       workflow_orchestrator.py public adapters (run_workflow, run_scenario)
       explanation_service.py   grounded explanation
       evidence.py              evidence from agent outputs
       audit_service.py         audit record builder
       stores.py                in-memory workflow and audit stores
       sample_data.py           seeded anomalies and scenarios
-  tests/                       112 pytest tests (including CORS and LangGraph tests)
+  tests/                       135 pytest tests (including CORS and LangGraph routing tests)
   requirements.txt
 frontend/
   Dockerfile                   Node 22 build stage + nginx runtime stage
@@ -826,9 +938,10 @@ decisions are documented in code:
   financial forecasts.
 - The MVP does not model currency conversion, credits, discounts or commitment
   accounting.
-- Phase 2.1 uses a fixed linear LangGraph path only. Conditional routing
-  (Phase 2.2) and controlled LLM summaries (Phase 2.3) are not implemented.
-- The graph trace is kept in graph state and structured logs only. It is not
-  stored in the workflow store, the audit record or an observability platform.
-- Future phases (conditional routing, controlled LLM summaries) are out of scope
-  for Phase 1.1 to Phase 1.4 and Phase 2.1.
+- Phase 2.2 adds deterministic conditional routing only. Controlled LLM
+  summaries (Phase 2.3) are not implemented.
+- The graph trace and route selection are kept in graph state and structured
+  logs only. They are not stored in the workflow store, the audit record or an
+  observability platform.
+- Controlled LLM summaries (Phase 2.3) are out of scope for Phase 1.1 to
+  Phase 1.4, Phase 2.1 and Phase 2.2.

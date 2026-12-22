@@ -1,15 +1,21 @@
-"""LangGraph linear workflow orchestration for AA014 (Phase 2.1).
+"""LangGraph workflow orchestration for AA014 (Phase 2.1 and 2.2).
 
 The graph keeps the Phase 1 business behavior and replaces only the
-sequencing mechanism. One compiled ``StateGraph`` runs a fixed linear path:
+sequencing mechanism. One compiled ``StateGraph`` runs a fixed shared path
+and then selects one deterministic route after the decision:
 
 START -> context -> cost_intake -> variance -> ownership_tagging ->
-budget_change -> finops_decision -> explanation_audit -> END
+budget_change -> finops_decision
+  -> conditional route (Product Bible section 20 and existing outcomes)
+  -> explanation_audit -> END
 
-There are no conditional edges. Invalid input and agent failures are handled
-inside nodes with guards, so the path stays linear and the Phase 1 skip and
-fallback behavior is preserved. Each node reuses the existing agents and
-services, returns explicit state updates and appends one graph trace entry.
+Routes read only the completed ``final_recommendation`` and existing agent
+outputs. The FinOps Decision Agent still evaluates every rule, so routing
+never suppresses a recommendation and simultaneous findings stay intact.
+Invalid input and agent failures are still handled inside nodes with guards;
+the route then only selects the matching follow-up node. Every route converges
+on the shared ``explanation_audit`` node. Each node reuses the existing agents
+and services, returns explicit state updates and appends one graph trace entry.
 
 The graph state is the run-scoped shared workflow context for one execution.
 It is never persisted and it is not long-term memory.
@@ -69,14 +75,57 @@ NODE_BUDGET_CHANGE = "budget_change"
 NODE_FINOPS_DECISION = "finops_decision"
 NODE_EXPLANATION_AUDIT = "explanation_audit"
 
-NODE_SEQUENCE: tuple[str, ...] = (
+NODE_ROUTE_INPUT_REJECTED = "route_input_rejected"
+NODE_ROUTE_WORKFLOW_INCOMPLETE = "route_workflow_incomplete"
+NODE_ROUTE_TAGGING = "route_tagging"
+NODE_ROUTE_ESCALATION = "route_escalation"
+NODE_ROUTE_INVESTIGATION = "route_investigation"
+NODE_ROUTE_NORMAL_REVIEW = "route_normal_review"
+
+# Nodes that always execute in this fixed order before the conditional edge.
+SHARED_NODE_SEQUENCE: tuple[str, ...] = (
     NODE_CONTEXT,
     NODE_COST_INTAKE,
     NODE_VARIANCE,
     NODE_OWNERSHIP,
     NODE_BUDGET_CHANGE,
     NODE_FINOPS_DECISION,
-    NODE_EXPLANATION_AUDIT,
+)
+
+# Stable route identifiers (Product Bible section 20 and existing outcomes).
+ROUTE_INPUT_REJECTED = "input_rejected"
+ROUTE_WORKFLOW_INCOMPLETE = "workflow_incomplete"
+ROUTE_TAGGING_PATH = "tagging_path"
+ROUTE_ESCALATION_PATH = "escalation_path"
+ROUTE_INVESTIGATION_PATH = "investigation_path"
+ROUTE_NORMAL_REVIEW_PATH = "normal_review_path"
+
+# Condition codes reported in the route trace and logs.
+CONDITION_INPUT_REJECTED = "INPUT_REJECTED"
+CONDITION_WORKFLOW_INCOMPLETE = "WORKFLOW_INCOMPLETE"
+CONDITION_TAG_GAP = "TAG_GAP"
+CONDITION_BUDGET_BREACH = "BUDGET_BREACH"
+CONDITION_LARGE_UNEXPLAINED = "LARGE_UNEXPLAINED"
+CONDITION_NORMAL_REVIEW = "NORMAL_REVIEW"
+
+ROUTE_DESTINATIONS: dict[str, str] = {
+    ROUTE_INPUT_REJECTED: NODE_ROUTE_INPUT_REJECTED,
+    ROUTE_WORKFLOW_INCOMPLETE: NODE_ROUTE_WORKFLOW_INCOMPLETE,
+    ROUTE_TAGGING_PATH: NODE_ROUTE_TAGGING,
+    ROUTE_ESCALATION_PATH: NODE_ROUTE_ESCALATION,
+    ROUTE_INVESTIGATION_PATH: NODE_ROUTE_INVESTIGATION,
+    ROUTE_NORMAL_REVIEW_PATH: NODE_ROUTE_NORMAL_REVIEW,
+}
+
+ROUTE_NODE_SEQUENCE: tuple[str, ...] = tuple(ROUTE_DESTINATIONS.values())
+
+# Deterministic precedence when several findings apply at the same time. It
+# follows the existing reporting order ACTION_ORDER and Product Bible section
+# 13 (metadata and budget hard rules first). The route never removes findings.
+ROUTE_ACTION_PRECEDENCE: tuple[tuple[str, str], ...] = (
+    ("TAGGING_FIX", ROUTE_TAGGING_PATH),
+    ("BUDGET_ESCALATION", ROUTE_ESCALATION_PATH),
+    ("INVESTIGATE_SPIKE", ROUTE_INVESTIGATION_PATH),
 )
 
 TraceStatus = Literal["COMPLETED", "SKIPPED", "FAILED"]
@@ -93,14 +142,23 @@ class GraphTraceEntry(TypedDict):
     duration_ms: float
 
 
+class RouteSelection(TypedDict):
+    """One deterministic route choice after the FinOps Decision Agent."""
+
+    condition: str
+    route: str
+    destination: str
+    reason: str
+
+
 class WorkflowState(TypedDict, total=False):
     """Typed graph state: the run-scoped shared workflow context for one run.
 
     The business fields mirror ``WorkflowContext``. ``agent_outputs``,
     ``errors`` and ``graph_trace`` use additive reducers so that a node update
     appends to the earlier values and never discards an earlier trace or error.
-    ``graph_trace`` is internal graph bookkeeping and is not part of the API
-    response.
+    ``graph_trace`` and ``route_selection`` are internal graph bookkeeping and
+    are not part of the API response.
     """
 
     workflow_id: str
@@ -125,6 +183,7 @@ class WorkflowState(TypedDict, total=False):
     submitted_at: datetime
     completed_at: datetime | None
 
+    route_selection: RouteSelection | None
     graph_trace: Annotated[list[GraphTraceEntry], operator.add]
 
 
@@ -220,6 +279,7 @@ def build_initial_state(
         scenario_id=scenario_id,
         agent_outputs=[],
         errors=[],
+        route_selection=None,
         graph_trace=[],
     )
 
@@ -520,6 +580,185 @@ def _explanation_audit_node(
     return updates, "COMPLETED", summary
 
 
+# --- Deterministic routing (Phase 2.2) -------------------------------------
+
+
+def evaluate_route(state: WorkflowState) -> RouteSelection:
+    """Deterministic routing test on the completed decision output.
+
+    Pure function: it reads the existing decision status, decision actions and
+    domain agent outputs, and returns the condition, route, destination node
+    and a short reason. It never changes the decision or suppresses a finding.
+    """
+    decision = state.get("final_recommendation")
+
+    if decision is None:
+        return RouteSelection(
+            condition=CONDITION_WORKFLOW_INCOMPLETE,
+            route=ROUTE_WORKFLOW_INCOMPLETE,
+            destination=NODE_ROUTE_WORKFLOW_INCOMPLETE,
+            reason=(
+                "FinOps Decision Agent produced no output, so the workflow "
+                "is incomplete."
+            ),
+        )
+
+    if decision.decision_status == "INVALID_INPUT":
+        validation = state.get("validation_result")
+        error_count = (
+            len(validation.errors) if validation is not None else len(decision.reasons)
+        )
+        return RouteSelection(
+            condition=CONDITION_INPUT_REJECTED,
+            route=ROUTE_INPUT_REJECTED,
+            destination=NODE_ROUTE_INPUT_REJECTED,
+            reason=(
+                f"Decision status is INVALID_INPUT after {error_count} validation "
+                "error(s); no review route applies."
+            ),
+        )
+
+    if decision.decision_status == "INCOMPLETE":
+        missing = [
+            name
+            for name in (
+                "validated_event",
+                "variance_metrics",
+                "ownership_status",
+                "budget_flags",
+            )
+            if state.get(name) is None
+        ]
+        detail = (
+            "missing output(s): " + ", ".join(missing)
+            if missing
+            else "an agent output is missing"
+        )
+        return RouteSelection(
+            condition=CONDITION_WORKFLOW_INCOMPLETE,
+            route=ROUTE_WORKFLOW_INCOMPLETE,
+            destination=NODE_ROUTE_WORKFLOW_INCOMPLETE,
+            reason=(
+                f"Decision status is INCOMPLETE ({detail}); no recommendation "
+                "route applies."
+            ),
+        )
+
+    actions = list(decision.actions)
+
+    if "TAGGING_FIX" in actions:
+        ownership = state.get("ownership_status")
+        gaps = (
+            ", ".join(ownership.missing_metadata)
+            if ownership is not None and ownership.missing_metadata
+            else "owner or tag metadata"
+        )
+        return RouteSelection(
+            condition=CONDITION_TAG_GAP,
+            route=ROUTE_TAGGING_PATH,
+            destination=NODE_ROUTE_TAGGING,
+            reason=f"Decision action TAGGING_FIX applies: missing {gaps}.",
+        )
+
+    if "BUDGET_ESCALATION" in actions:
+        budget = state.get("budget_flags")
+        currency = state["cost_event"].currency
+        detail = (
+            f"spend {budget.current_cost:,.2f} {currency} exceeds the budget of "
+            f"{budget.budget_threshold:,.2f} {currency} by "
+            f"{budget.budget_excess:,.2f} {currency} "
+            f"({budget.budget_utilisation_percent:.2f}% of budget)"
+            if budget is not None
+            else "budget threshold breach"
+        )
+        return RouteSelection(
+            condition=CONDITION_BUDGET_BREACH,
+            route=ROUTE_ESCALATION_PATH,
+            destination=NODE_ROUTE_ESCALATION,
+            reason=f"Decision action BUDGET_ESCALATION applies: {detail}.",
+        )
+
+    if "INVESTIGATE_SPIKE" in actions:
+        variance = state.get("variance_metrics")
+        currency = state["cost_event"].currency
+        detail = (
+            f"cost increased {variance.percentage_variance:+.2f}% "
+            f"({variance.absolute_variance:,.2f} {currency}) with severity "
+            f"{variance.severity} and no approved planned change"
+            if variance is not None
+            else "large unexplained variance"
+        )
+        return RouteSelection(
+            condition=CONDITION_LARGE_UNEXPLAINED,
+            route=ROUTE_INVESTIGATION_PATH,
+            destination=NODE_ROUTE_INVESTIGATION,
+            reason=f"Decision action INVESTIGATE_SPIKE applies: {detail}.",
+        )
+
+    # Normal review path: OWNER_REVIEW (approved planned change or moderate
+    # unexplained variance) or NO_ACTION.
+    budget = state.get("budget_flags")
+    if "OWNER_REVIEW" in actions and budget is not None and budget.planned_change:
+        reason = (
+            "Decision action OWNER_REVIEW applies; an approved planned change is "
+            f"recorded ({budget.change_reference or 'no reference'})."
+        )
+    elif "OWNER_REVIEW" in actions:
+        reason = (
+            "Decision action OWNER_REVIEW applies for a moderate variance without "
+            "an approved planned change."
+        )
+    else:
+        reason = (
+            "No tag gap, budget breach, large unexplained variance or owner "
+            f"review applies; decision actions: {', '.join(actions) or 'none'}."
+        )
+    return RouteSelection(
+        condition=CONDITION_NORMAL_REVIEW,
+        route=ROUTE_NORMAL_REVIEW_PATH,
+        destination=NODE_ROUTE_NORMAL_REVIEW,
+        reason=reason,
+    )
+
+
+def route_after_decision(state: WorkflowState) -> str:
+    """LangGraph conditional-edge router: evaluate and select one route."""
+    selection = evaluate_route(state)
+    workflow_id = state.get("workflow_id")
+    logger.info(
+        "workflow_graph route_evaluated workflow_id=%s route=%s condition=%s",
+        workflow_id,
+        selection["route"],
+        selection["condition"],
+    )
+    logger.info(
+        "workflow_graph route_selected workflow_id=%s route=%s destination=%s reason=%s",
+        workflow_id,
+        selection["route"],
+        selection["destination"],
+        selection["reason"],
+    )
+    return selection["destination"]
+
+
+def _make_route_node():
+    """Build the handler for one route node.
+
+    The route node records the route selection in graph state and completes
+    the route trace. It does not change the decision, explanation or audit.
+    """
+
+    def node(state: WorkflowState, config: RunnableConfig) -> NodeResult:
+        selection = evaluate_route(state)
+        summary = (
+            f"Route {selection['route']} selected for condition "
+            f"{selection['condition']}: {selection['reason']}"
+        )
+        return {"route_selection": selection}, "COMPLETED", summary
+
+    return node
+
+
 # --- Graph -----------------------------------------------------------------
 
 
@@ -561,7 +800,7 @@ def _traced(node_id: str, node_fn):
 
 
 def build_workflow_graph() -> CompiledStateGraph:
-    """Build and compile the fixed linear AA014 workflow graph."""
+    """Build and compile the AA014 workflow graph with deterministic routes."""
     graph = StateGraph(WorkflowState)
     graph.add_node(NODE_CONTEXT, _traced(NODE_CONTEXT, _context_node))
     graph.add_node(NODE_COST_INTAKE, _traced(NODE_COST_INTAKE, _cost_intake_node))
@@ -571,6 +810,9 @@ def build_workflow_graph() -> CompiledStateGraph:
     graph.add_node(
         NODE_FINOPS_DECISION, _traced(NODE_FINOPS_DECISION, _finops_decision_node)
     )
+    for route_node in ROUTE_DESTINATIONS.values():
+        graph.add_node(route_node, _traced(route_node, _make_route_node()))
+        graph.add_edge(route_node, NODE_EXPLANATION_AUDIT)
     graph.add_node(
         NODE_EXPLANATION_AUDIT, _traced(NODE_EXPLANATION_AUDIT, _explanation_audit_node)
     )
@@ -581,7 +823,11 @@ def build_workflow_graph() -> CompiledStateGraph:
     graph.add_edge(NODE_VARIANCE, NODE_OWNERSHIP)
     graph.add_edge(NODE_OWNERSHIP, NODE_BUDGET_CHANGE)
     graph.add_edge(NODE_BUDGET_CHANGE, NODE_FINOPS_DECISION)
-    graph.add_edge(NODE_FINOPS_DECISION, NODE_EXPLANATION_AUDIT)
+    graph.add_conditional_edges(
+        NODE_FINOPS_DECISION,
+        route_after_decision,
+        {route_node: route_node for route_node in ROUTE_DESTINATIONS.values()},
+    )
     graph.add_edge(NODE_EXPLANATION_AUDIT, END)
 
     return graph.compile()

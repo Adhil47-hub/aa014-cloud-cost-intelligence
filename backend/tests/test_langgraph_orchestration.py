@@ -1,4 +1,8 @@
-"""Phase 2.1 tests: LangGraph linear orchestration with unchanged behavior."""
+"""LangGraph orchestration tests: Phase 2.1 linear graph, Phase 2.2 routes.
+
+The Phase 2.1 business checks stay in this file. The graph topology checks now
+expect the six deterministic conditional routes added in Phase 2.2.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +15,9 @@ import app.services.workflow_graph as workflow_graph
 from app.services.sample_data import SCENARIO_A, SCENARIO_D
 from app.services.stores import AuditStore, WorkflowStore
 from app.services.workflow_graph import (
-    NODE_SEQUENCE,
+    NODE_EXPLANATION_AUDIT,
+    ROUTE_DESTINATIONS,
+    SHARED_NODE_SEQUENCE,
     WORKFLOW_GRAPH,
     build_workflow_graph,
     run_workflow_graph,
@@ -30,26 +36,38 @@ FIVE_AGENTS = [
     "FinOps Decision Agent",
 ]
 
-EXPECTED_NODES = [
+ROUTE_NODES = [
+    "route_input_rejected",
+    "route_workflow_incomplete",
+    "route_tagging",
+    "route_escalation",
+    "route_investigation",
+    "route_normal_review",
+]
+
+EXPECTED_SHARED_NODES = [
     "context",
     "cost_intake",
     "variance",
     "ownership_tagging",
     "budget_change",
     "finops_decision",
-    "explanation_audit",
 ]
 
-EXPECTED_EDGES = [
+EXPECTED_NODES = [*EXPECTED_SHARED_NODES, *ROUTE_NODES, "explanation_audit"]
+
+EXPECTED_FIXED_EDGES = [
     ("__start__", "context"),
     ("context", "cost_intake"),
     ("cost_intake", "variance"),
     ("variance", "ownership_tagging"),
     ("ownership_tagging", "budget_change"),
     ("budget_change", "finops_decision"),
-    ("finops_decision", "explanation_audit"),
     ("explanation_audit", "__end__"),
+    *[(node, "explanation_audit") for node in ROUTE_NODES],
 ]
+
+EXPECTED_CONDITIONAL_EDGES = [("finops_decision", node) for node in ROUTE_NODES]
 
 
 def _isolated():
@@ -70,23 +88,23 @@ def test_langgraph_is_explicit_backend_dependency():
     assert importlib.metadata.version("langgraph")
 
 
-def test_graph_compiles_with_fixed_linear_edges():
+def test_graph_compiles_with_explicit_conditional_routes():
     compiled = build_workflow_graph()
 
     assert isinstance(compiled, CompiledStateGraph)
     assert isinstance(WORKFLOW_GRAPH, CompiledStateGraph)
-    assert list(NODE_SEQUENCE) == EXPECTED_NODES
+    assert list(SHARED_NODE_SEQUENCE) == EXPECTED_SHARED_NODES
+    assert sorted(ROUTE_DESTINATIONS.values()) == sorted(ROUTE_NODES)
 
     drawn = WORKFLOW_GRAPH.get_graph()
     node_ids = {node for node in drawn.nodes if not node.startswith("__")}
     assert node_ids == set(EXPECTED_NODES)
 
     edges = [(edge.source, edge.target, edge.conditional) for edge in drawn.edges]
-    assert len(edges) == len(EXPECTED_EDGES)
-    assert sorted((source, target) for source, target, _ in edges) == sorted(
-        EXPECTED_EDGES
-    )
-    assert all(conditional is False for _, _, conditional in edges)
+    fixed = sorted((source, target) for source, target, cond in edges if not cond)
+    conditional = sorted((source, target) for source, target, cond in edges if cond)
+    assert fixed == sorted(EXPECTED_FIXED_EDGES)
+    assert conditional == sorted(EXPECTED_CONDITIONAL_EDGES)
 
 
 def test_public_workflow_invocation_uses_compiled_graph(
@@ -112,10 +130,15 @@ def test_public_workflow_invocation_uses_compiled_graph(
 
     assert context.status == "COMPLETED"
     assert "state" in captured
-    assert [entry["node"] for entry in captured["state"]["graph_trace"]] == EXPECTED_NODES
+    expected_trace = [
+        *EXPECTED_SHARED_NODES,
+        "route_normal_review",
+        "explanation_audit",
+    ]
+    assert [entry["node"] for entry in captured["state"]["graph_trace"]] == expected_trace
 
 
-def test_valid_workflow_executes_nodes_in_fixed_order(policy):
+def test_valid_workflow_executes_shared_nodes_and_selected_route(policy):
     workflow_store, audit_store = _isolated()
     state = run_workflow_graph(
         SCENARIO_D.event,
@@ -125,7 +148,11 @@ def test_valid_workflow_executes_nodes_in_fixed_order(policy):
     )
 
     trace = state["graph_trace"]
-    assert [entry["node"] for entry in trace] == EXPECTED_NODES
+    assert [entry["node"] for entry in trace] == [
+        *EXPECTED_SHARED_NODES,
+        "route_tagging",
+        "explanation_audit",
+    ]
     assert all(entry["status"] == "COMPLETED" for entry in trace)
     assert all(entry["entered_at"] for entry in trace)
     assert all(entry["completed_at"] for entry in trace)
@@ -162,6 +189,8 @@ def test_graph_state_preserves_run_scoped_context(policy):
     assert state["status"] == "COMPLETED"
     assert state["submitted_at"] is not None
     assert state["completed_at"] is not None
+    assert state["route_selection"] is not None
+    assert state["route_selection"]["route"] == "tagging_path"
 
 
 def test_scenario_d_matches_phase_1_deterministic_output(policy):
@@ -238,9 +267,14 @@ def test_invalid_input_preserves_skip_and_finalize_behavior(policy, make_event):
         "ownership_tagging": "SKIPPED",
         "budget_change": "SKIPPED",
         "finops_decision": "COMPLETED",
+        "route_input_rejected": "COMPLETED",
         "explanation_audit": "COMPLETED",
     }
-    assert [entry["node"] for entry in state["graph_trace"]] == EXPECTED_NODES
+    assert [entry["node"] for entry in state["graph_trace"]] == [
+        *EXPECTED_SHARED_NODES,
+        "route_input_rejected",
+        "explanation_audit",
+    ]
     assert state["variance_metrics"] is None
     assert state["ownership_status"] is None
     assert state["budget_flags"] is None
@@ -281,6 +315,7 @@ def test_domain_agent_failure_keeps_failed_incomplete_and_finalizes(
     assert statuses["ownership_tagging"] == "COMPLETED"
     assert statuses["budget_change"] == "COMPLETED"
     assert statuses["finops_decision"] == "COMPLETED"
+    assert statuses["route_workflow_incomplete"] == "COMPLETED"
     assert statuses["explanation_audit"] == "COMPLETED"
     assert any("Variance Agent failed" in error for error in state["errors"])
     assert any("R90_WORKFLOW_INCOMPLETE" in error for error in state["errors"])
@@ -319,15 +354,18 @@ def test_workflow_and_audit_stores_receive_completed_result(policy):
     assert record.fallback_status == "NONE"
 
 
-def test_no_llm_routing_rag_vector_db_or_mcp_introduced():
+def test_conditional_routing_added_without_llm_rag_vector_db_or_mcp():
     source = GRAPH_SOURCE.read_text(encoding="utf-8")
-    assert "add_conditional_edges" not in source
+    assert "add_conditional_edges" in source
+    assert "def evaluate_route" in source
+    assert "def route_after_decision" in source
     assert "MemorySaver" not in source
     assert "checkpointer" not in source
 
     drawn = WORKFLOW_GRAPH.get_graph()
-    assert all(edge.conditional is False for edge in drawn.edges)
-    assert len(list(drawn.edges)) == len(EXPECTED_EDGES)
+    conditional = [edge for edge in drawn.edges if edge.conditional]
+    assert len(conditional) == len(ROUTE_DESTINATIONS)
+    assert all(edge.source == "finops_decision" for edge in conditional)
 
     requirements = REQUIREMENTS.read_text(encoding="utf-8").lower()
     for forbidden in (

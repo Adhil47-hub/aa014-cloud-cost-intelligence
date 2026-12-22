@@ -1,15 +1,16 @@
-"""Workflow adapter for AA014 (Phase 2.1: LangGraph linear orchestration).
+"""Workflow adapter for AA014 (LangGraph orchestration, Phases 2.1 and 2.2).
 
-Sequence (Product Bible section 14, implemented as a fixed linear LangGraph
-StateGraph in ``app.services.workflow_graph``):
+Sequence (Product Bible section 14, implemented as a LangGraph StateGraph in
+``app.services.workflow_graph``):
 
 business input -> context -> Cost Intake Agent -> Variance Agent ->
 Ownership & Tagging Agent -> Budget & Change Agent -> FinOps Decision Agent ->
-explanation -> audit.
+deterministic route (Phase 2.2) -> explanation -> audit.
 
 This module keeps the existing public adapters (``run_workflow``,
-``run_scenario``, ``summarise``). Sequencing, node guards and graph trace live
-in the compiled graph; business logic stays in the agents.
+``run_scenario``, ``summarise``). Sequencing, node guards, deterministic
+routing and graph trace live in the compiled graph; business logic stays in
+the agents.
 """
 
 from __future__ import annotations
