@@ -8,6 +8,15 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
+class AuditRoute(BaseModel):
+    """Optional route information recorded for one workflow execution."""
+
+    condition: str
+    route: str
+    destination: str
+    reason: str
+
+
 class AuditRecord(BaseModel):
     """Immutable record of one workflow execution."""
 
@@ -26,3 +35,4 @@ class AuditRecord(BaseModel):
     errors: list[str] = Field(default_factory=list)
     fallback_status: str = "NONE"
     status: str = "COMPLETED"
+    route: AuditRoute | None = None

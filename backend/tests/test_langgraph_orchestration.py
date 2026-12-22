@@ -1,7 +1,8 @@
 """LangGraph orchestration tests: Phase 2.1 linear graph, Phase 2.2 routes.
 
 The Phase 2.1 business checks stay in this file. The graph topology checks now
-expect the six deterministic conditional routes added in Phase 2.2.
+expect the seven deterministic conditional routes added in Phase 2.2,
+including the action-set multi-finding route.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ ROUTE_NODES = [
     "route_tagging",
     "route_escalation",
     "route_investigation",
+    "route_multi_finding",
     "route_normal_review",
 ]
 
@@ -150,7 +152,7 @@ def test_valid_workflow_executes_shared_nodes_and_selected_route(policy):
     trace = state["graph_trace"]
     assert [entry["node"] for entry in trace] == [
         *EXPECTED_SHARED_NODES,
-        "route_tagging",
+        "route_multi_finding",
         "explanation_audit",
     ]
     assert all(entry["status"] == "COMPLETED" for entry in trace)
@@ -190,7 +192,11 @@ def test_graph_state_preserves_run_scoped_context(policy):
     assert state["submitted_at"] is not None
     assert state["completed_at"] is not None
     assert state["route_selection"] is not None
-    assert state["route_selection"]["route"] == "tagging_path"
+    assert state["route_selection"]["route"] == "multi_finding_path"
+    assert state["route_context"] is not None
+    assert [
+        follow_up["action"] for follow_up in state["route_context"]["follow_ups"]
+    ] == ["TAGGING_FIX", "BUDGET_ESCALATION", "INVESTIGATE_SPIKE"]
 
 
 def test_scenario_d_matches_phase_1_deterministic_output(policy):
@@ -359,8 +365,11 @@ def test_conditional_routing_added_without_llm_rag_vector_db_or_mcp():
     assert "add_conditional_edges" in source
     assert "def evaluate_route" in source
     assert "def route_after_decision" in source
+    assert "route_context" in source
+    assert "ROUTE_ACTION_PRECEDENCE" not in source
     assert "MemorySaver" not in source
     assert "checkpointer" not in source
+    assert set(workflow_graph.ROUTE_NODE_HANDLERS) == set(ROUTE_DESTINATIONS.values())
 
     drawn = WORKFLOW_GRAPH.get_graph()
     conditional = [edge for edge in drawn.edges if edge.conditional]

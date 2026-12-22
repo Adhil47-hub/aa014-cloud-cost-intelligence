@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from datetime import datetime, timezone
 
 from app.config import FinOpsPolicy, get_policy
-from app.models.audit import AuditRecord
+from app.models.audit import AuditRecord, AuditRoute
 from app.models.workflow_context import WorkflowContext
 from app.services.stores import AUDIT_STORE, AuditStore
 
@@ -17,10 +18,27 @@ def _input_hash(payload: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _audit_route(route_selection: Mapping[str, str] | None) -> AuditRoute | None:
+    if route_selection is None:
+        return None
+    return AuditRoute(
+        condition=route_selection["condition"],
+        route=route_selection["route"],
+        destination=route_selection["destination"],
+        reason=route_selection["reason"],
+    )
+
+
 def build_audit_record(
-    context: WorkflowContext, policy: FinOpsPolicy | None = None
+    context: WorkflowContext,
+    policy: FinOpsPolicy | None = None,
+    route_selection: Mapping[str, str] | None = None,
 ) -> AuditRecord:
-    """Create the audit record for a completed workflow."""
+    """Create the audit record for a completed workflow.
+
+    ``route_selection`` is optional so existing callers keep the same behavior.
+    When given, it is recorded in the additive ``route`` field only.
+    """
     policy = policy or get_policy()
     input_payload = context.cost_event.model_dump(mode="json")
     decision = context.final_recommendation
@@ -60,6 +78,7 @@ def build_audit_record(
         errors=list(context.errors),
         fallback_status=fallback_status,
         status=context.status,
+        route=_audit_route(route_selection),
     )
 
 
@@ -67,8 +86,10 @@ def record_audit(
     context: WorkflowContext,
     policy: FinOpsPolicy | None = None,
     store: AuditStore | None = None,
+    *,
+    route_selection: Mapping[str, str] | None = None,
 ) -> AuditRecord:
     """Build and store the audit record, then return it."""
-    record = build_audit_record(context, policy)
+    record = build_audit_record(context, policy, route_selection=route_selection)
     (store or AUDIT_STORE).add(record)
     return record
