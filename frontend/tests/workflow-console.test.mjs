@@ -18,11 +18,21 @@ await build({
     contents: `
       import React from "react";
       import { renderToStaticMarkup } from "react-dom/server";
+      import { ReviewResult } from "./src/components/ReviewResult.tsx";
       import { WorkflowConsole } from "./src/components/WorkflowConsole.tsx";
 
       export function render(workflow, policy) {
         return renderToStaticMarkup(
           React.createElement(WorkflowConsole, { workflow, policy }),
+        );
+      }
+
+      export function renderResult(workflow) {
+        return renderToStaticMarkup(
+          React.createElement(ReviewResult, {
+            workflow,
+            onSelectAudit: () => {},
+          }),
         );
       }
     `,
@@ -37,7 +47,7 @@ await build({
   logLevel: "silent",
 });
 
-const { render } = createRequire(import.meta.url)(outfile);
+const { render, renderResult } = createRequire(import.meta.url)(outfile);
 
 after(async () => {
   await rm(outdir, { recursive: true, force: true });
@@ -317,4 +327,271 @@ test("console labels reconstructed input accurately and separates producers from
   assert.doesNotMatch(html, /Every agent reads from it/);
   assert.doesNotMatch(html, /Reads from context/);
   assert.doesNotMatch(html, /Writes to context/);
+});
+
+function explanationWithLlm(llm) {
+  return {
+    headline: "1 recommendation for res-test-1: OWNER_REVIEW.",
+    narrative: ["Agents executed: Cost Intake Agent, Variance Agent."],
+    rule_reasons: ["R06: explained by an approved planned change."],
+    evidence: [],
+    limitations: [],
+    guardrails: ["No automated shutdown."],
+    llm,
+  };
+}
+
+const llmBase = {
+  llm_used: true,
+  provider: "gemini",
+  model: "gemini-3.5-flash-lite",
+  status: "SUCCESS",
+  fallback_used: false,
+  validation_status: "PASSED",
+  duration_ms: 12.5,
+  error_category: null,
+};
+
+const llmContent = {
+  summary: "The deterministic route is normal_review_path.",
+  reasons: ["R06 records an approved planned change."],
+  investigation_summary: "No investigation follow-up applies.",
+};
+
+test("LLM-enhanced explanation shows completed enhancement stage", () => {
+  const html = render(
+    makeWorkflow({
+      explanation: explanationWithLlm({
+        ...llmBase,
+        content: llmContent,
+      }),
+    }),
+    policy,
+  );
+
+  const stage = stageStatus(html, "LLM explanation enhancement");
+  assert.equal(stage.label, "COMPLETED");
+  assert.equal(stage.state, "completed");
+  assert.match(
+    stageChunk(html, "LLM explanation enhancement"),
+    /LLM-enhanced explanation from gemini \(gemini-3\.5-flash-lite\)/,
+  );
+  assert.match(
+    stageChunk(html, "LLM explanation enhancement"),
+    /The deterministic fields are unchanged/,
+  );
+});
+
+test("disabled LLM shows the enhancement stage as NOT EXECUTED", () => {
+  const html = render(
+    makeWorkflow({
+      explanation: explanationWithLlm({
+        ...llmBase,
+        llm_used: false,
+        status: "DISABLED",
+        validation_status: "NOT_RUN",
+        duration_ms: 0,
+        content: null,
+      }),
+    }),
+    policy,
+  );
+
+  const stage = stageStatus(html, "LLM explanation enhancement");
+  assert.equal(stage.label, "NOT EXECUTED");
+  assert.match(stageChunk(html, "LLM explanation enhancement"), /LLM disabled/);
+});
+
+test("LLM fallback shows FAILED with deterministic fallback", () => {
+  const html = render(
+    makeWorkflow({
+      explanation: explanationWithLlm({
+        ...llmBase,
+        llm_used: false,
+        status: "UNAVAILABLE",
+        fallback_used: true,
+        validation_status: "NOT_RUN",
+        error_category: "TIMEOUT",
+        content: null,
+      }),
+    }),
+    policy,
+  );
+
+  const stage = stageStatus(html, "LLM explanation enhancement");
+  assert.equal(stage.label, "FAILED");
+  assert.equal(stage.state, "failed");
+  assert.match(
+    stageChunk(html, "LLM explanation enhancement"),
+    /Deterministic fallback used: LLM status UNAVAILABLE \(TIMEOUT\)/,
+  );
+});
+
+test("LLM-enhanced review result shows enhanced text and keeps the deterministic explanation", () => {
+  const html = renderResult(
+    makeWorkflow({
+      explanation: explanationWithLlm({
+        ...llmBase,
+        content: llmContent,
+      }),
+    }),
+  );
+
+  assert.match(html, /LLM-enhanced/);
+  assert.match(html, /The deterministic route is normal_review_path\./);
+  assert.match(html, /R06 records an approved planned change\./);
+  assert.match(html, /No investigation follow-up applies\./);
+  assert.match(html, /Deterministic explanation/);
+  assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
+  assert.match(
+    html,
+    /did not change the recommendation, rules, route, priority, score, evidence or actions/,
+  );
+});
+
+test("LLM fallback review result shows fallback status and no enhanced text", () => {
+  const html = renderResult(
+    makeWorkflow({
+      explanation: explanationWithLlm({
+        ...llmBase,
+        llm_used: false,
+        status: "INVALID_OUTPUT",
+        fallback_used: true,
+        validation_status: "FAILED",
+        error_category: "MALFORMED_JSON",
+        content: null,
+      }),
+    }),
+  );
+
+  assert.match(html, /Deterministic fallback/);
+  assert.match(html, /INVALID_OUTPUT \(MALFORMED_JSON\)/);
+  assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
+  assert.doesNotMatch(html, /LLM-enhanced summary/);
+});
+
+test("disabled LLM review result shows LLM disabled and deterministic explanation", () => {
+  const html = renderResult(
+    makeWorkflow({
+      explanation: explanationWithLlm({
+        ...llmBase,
+        llm_used: false,
+        status: "DISABLED",
+        validation_status: "NOT_RUN",
+        duration_ms: 0,
+        content: null,
+      }),
+    }),
+  );
+
+  assert.match(html, /LLM disabled/);
+  assert.match(html, /The deterministic explanation is shown\./);
+  assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
+  assert.doesNotMatch(html, /LLM-enhanced summary/);
+});
+
+test("skipped LLM console stage shows NOT EXECUTED with skipped detail", () => {
+  const html = render(
+    makeWorkflow({
+      explanation: explanationWithLlm({
+        ...llmBase,
+        llm_used: false,
+        status: "SKIPPED",
+        fallback_used: false,
+        validation_status: "NOT_RUN",
+        duration_ms: 0,
+        content: null,
+      }),
+    }),
+    policy,
+  );
+
+  const stage = stageStatus(html, "LLM explanation enhancement");
+  assert.equal(stage.label, "NOT EXECUTED");
+  assert.equal(stage.state, "not_executed");
+  assert.match(
+    stageChunk(html, "LLM explanation enhancement"),
+    /LLM enhancement skipped for this workflow/,
+  );
+});
+
+test("UNAVAILABLE review result shows fallback and deterministic explanation", () => {
+  const html = renderResult(
+    makeWorkflow({
+      explanation: explanationWithLlm({
+        ...llmBase,
+        llm_used: false,
+        status: "UNAVAILABLE",
+        fallback_used: true,
+        validation_status: "NOT_RUN",
+        error_category: "TIMEOUT",
+        content: null,
+      }),
+    }),
+  );
+
+  assert.match(html, /Deterministic fallback/);
+  assert.match(html, /UNAVAILABLE \(TIMEOUT\)/);
+  assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
+  assert.doesNotMatch(html, /LLM-enhanced summary/);
+});
+
+test("FAILED AUTH_ERROR review result shows fallback and deterministic explanation", () => {
+  const html = renderResult(
+    makeWorkflow({
+      explanation: explanationWithLlm({
+        ...llmBase,
+        llm_used: false,
+        status: "FAILED",
+        fallback_used: true,
+        validation_status: "NOT_RUN",
+        error_category: "AUTH_ERROR",
+        content: null,
+      }),
+    }),
+  );
+
+  assert.match(html, /Deterministic fallback/);
+  assert.match(html, /FAILED \(AUTH_ERROR\)/);
+  assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
+  assert.doesNotMatch(html, /LLM-enhanced summary/);
+});
+
+test("SUCCESS with null content does not show an LLM-enhanced badge or text", () => {
+  const html = renderResult(
+    makeWorkflow({
+      explanation: explanationWithLlm({
+        ...llmBase,
+        status: "SUCCESS",
+        content: null,
+      }),
+    }),
+  );
+
+  assert.doesNotMatch(html, /LLM-enhanced/);
+  assert.match(html, /valid enhanced content is missing/);
+  assert.match(html, /Deterministic explanation/);
+  assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
+  assert.doesNotMatch(html, /LLM-enhanced summary/);
+});
+
+test("SKIPPED review result shows skipped status and deterministic explanation", () => {
+  const html = renderResult(
+    makeWorkflow({
+      explanation: explanationWithLlm({
+        ...llmBase,
+        llm_used: false,
+        status: "SKIPPED",
+        fallback_used: false,
+        validation_status: "NOT_RUN",
+        duration_ms: 0,
+        content: null,
+      }),
+    }),
+  );
+
+  assert.match(html, /LLM skipped/);
+  assert.match(html, /The deterministic explanation is shown\./);
+  assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
+  assert.doesNotMatch(html, /LLM-enhanced summary/);
 });

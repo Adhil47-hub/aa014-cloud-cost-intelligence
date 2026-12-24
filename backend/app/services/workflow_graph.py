@@ -1,12 +1,14 @@
-"""LangGraph workflow orchestration for AA014 (Phase 2.1 and 2.2).
+"""LangGraph workflow orchestration for AA014 (Phases 2.1, 2.2 and 2.3).
 
 The graph keeps the Phase 1 business behavior and replaces only the
-sequencing mechanism. One compiled ``StateGraph`` runs a fixed shared path
-and then selects one deterministic route after the decision:
+sequencing mechanism. One compiled ``StateGraph`` runs a fixed shared path,
+selects one deterministic route after the decision and then runs one shared
+controlled LLM explanation node:
 
 START -> context -> cost_intake -> variance -> ownership_tagging ->
 budget_change -> finops_decision
   -> conditional route (Product Bible section 20 and existing outcomes)
+  -> llm_explanation (Phase 2.3, bounded and fallback-safe)
   -> explanation_audit -> END
 
 Routing uses the set of decision actions, not a priority order. One action
@@ -18,11 +20,15 @@ The FinOps Decision Agent still evaluates every rule, so routing never
 suppresses a recommendation and simultaneous findings stay intact. Invalid
 input and agent failures are still handled inside nodes with guards; the route
 then selects the matching follow-up node. Every route converges on the shared
-``explanation_audit`` node. Each node reuses the existing agents and services,
-returns explicit state updates and appends one graph trace entry.
+``llm_explanation`` node and then on the shared ``explanation_audit`` node.
+The LLM node only adds validated text to the existing deterministic
+explanation; it cannot change decisions, rules, scores, routes or evidence.
+Any LLM failure keeps the deterministic explanation.
 
-The graph state is the run-scoped shared workflow context for one execution.
-It is never persisted and it is not long-term memory.
+Each node reuses the existing agents and services, returns explicit state
+updates and appends one graph trace entry. The graph state is the run-scoped
+shared workflow context for one execution. It is never persisted and it is
+not long-term memory.
 """
 
 from __future__ import annotations
@@ -66,6 +72,13 @@ from app.models.workflow_context import AgentTrace, WorkflowContext
 from app.services.audit_service import record_audit
 from app.services.context_builder import build_context
 from app.services.explanation_service import build_explanation
+from app.services.llm_service import (
+    LLMSettings,
+    enhance_explanation,
+    fallback_llm_enhancement,
+    load_llm_settings,
+    skipped_llm_enhancement,
+)
 from app.services.stores import AUDIT_STORE, WORKFLOW_STORE, AuditStore, WorkflowStore
 
 logger = logging.getLogger(__name__)
@@ -77,6 +90,7 @@ NODE_VARIANCE = "variance"
 NODE_OWNERSHIP = "ownership_tagging"
 NODE_BUDGET_CHANGE = "budget_change"
 NODE_FINOPS_DECISION = "finops_decision"
+NODE_LLM_EXPLANATION = "llm_explanation"
 NODE_EXPLANATION_AUDIT = "explanation_audit"
 
 NODE_ROUTE_INPUT_REJECTED = "route_input_rejected"
@@ -265,6 +279,12 @@ def _runtime_config(
         configurable.get("workflow_store") or WORKFLOW_STORE,
         configurable.get("audit_store") or AUDIT_STORE,
     )
+
+
+def _llm_settings(config: RunnableConfig | None) -> LLMSettings:
+    configurable = (config or {}).get("configurable", {})
+    injected = configurable.get("llm_settings")
+    return injected if isinstance(injected, LLMSettings) else load_llm_settings()
 
 
 def _input_is_valid(state: WorkflowState) -> bool:
@@ -599,7 +619,7 @@ def _explanation_audit_node(
 ) -> NodeResult:
     policy, workflow_store, audit_store = _runtime_config(config)
     context = context_from_state(state)
-    context.explanation = build_explanation(context)
+    context.explanation = state.get("explanation") or build_explanation(context)
     context.completed_at = datetime.now(timezone.utc)
     record = record_audit(
         context,
@@ -619,6 +639,195 @@ def _explanation_audit_node(
         "audit_reference": context.audit_reference,
     }
     return updates, "COMPLETED", summary
+
+
+# --- Controlled LLM explanation enhancement (Phase 2.3) --------------------
+
+
+def _build_llm_evidence(state: WorkflowState, explanation: Explanation) -> dict[str, Any]:
+    """Bounded evidence from deterministic outputs only; never the full state."""
+    decision = state.get("final_recommendation")
+    selection = state.get("route_selection")
+    validation = state.get("validation_result")
+    variance = state.get("variance_metrics")
+    ownership = state.get("ownership_status")
+    budget = state.get("budget_flags")
+    route_context = state.get("route_context")
+    event = state["cost_event"]
+
+    route = None
+    if selection is not None:
+        route = {
+            "condition": selection["condition"],
+            "route": selection["route"],
+            "reason": selection["reason"],
+        }
+
+    decision_payload = None
+    if decision is not None:
+        decision_payload = {
+            "decision_status": decision.decision_status,
+            "actions": list(decision.actions),
+            "triggered_rules": list(decision.triggered_rules),
+            "priority": decision.priority,
+            "score": decision.score,
+            "guardrails": list(decision.guardrails),
+            "triggered_rule_details": [
+                {
+                    "rule_id": evaluation.rule_id,
+                    "action": evaluation.action,
+                    "description": evaluation.description,
+                    "reason": evaluation.reason,
+                }
+                for evaluation in decision.rule_evaluations
+                if evaluation.triggered
+            ],
+            "evidence": [
+                {
+                    "source_agent": item.source_agent,
+                    "metric": item.metric,
+                    "value": item.value,
+                    "detail": item.detail,
+                }
+                for item in decision.evidence
+            ],
+        }
+
+    findings = {
+        "validation": (
+            None
+            if validation is None
+            else {
+                "is_valid": validation.is_valid,
+                "errors": list(validation.errors),
+                "warnings": list(validation.warnings),
+            }
+        ),
+        "variance": (
+            None
+            if variance is None
+            else {
+                "baseline_cost": variance.baseline_cost,
+                "current_cost": variance.current_cost,
+                "absolute_variance": variance.absolute_variance,
+                "percentage_variance": variance.percentage_variance,
+                "direction": variance.direction,
+                "severity": variance.severity,
+            }
+        ),
+        "ownership": (
+            None
+            if ownership is None
+            else {
+                "owner": ownership.owner,
+                "owner_found": ownership.owner_found,
+                "required_tags": list(ownership.required_tags),
+                "missing_tags": list(ownership.missing_tags),
+                "missing_metadata": list(ownership.missing_metadata),
+                "is_compliant": ownership.is_compliant,
+            }
+        ),
+        "budget": (
+            None
+            if budget is None
+            else {
+                "budget_threshold": budget.budget_threshold,
+                "current_cost": budget.current_cost,
+                "budget_breached": budget.budget_breached,
+                "budget_excess": budget.budget_excess,
+                "budget_utilisation_percent": budget.budget_utilisation_percent,
+                "planned_change": budget.planned_change,
+                "change_reference": budget.change_reference,
+                "change_status": budget.change_status,
+            }
+        ),
+    }
+
+    follow_ups = []
+    if route_context is not None:
+        follow_ups = [
+            {
+                "action": follow_up["action"],
+                "condition": follow_up["condition"],
+                "rules": list(follow_up["rules"]),
+                "facts": follow_up["facts"],
+            }
+            for follow_up in route_context["follow_ups"]
+        ]
+
+    return {
+        "resource": {
+            "resource_id": event.resource_id,
+            "resource_name": event.resource_name,
+            "resource_type": event.resource_type,
+            "currency": event.currency,
+        },
+        "route": route,
+        "decision": decision_payload,
+        "findings": findings,
+        "follow_ups": follow_ups,
+        "limitations": list(explanation.limitations),
+        "errors": list(state.get("errors", [])),
+    }
+
+
+def _llm_is_applicable(state: WorkflowState) -> bool:
+    """Return False when there is no valid recommendation to explain."""
+    selection = state.get("route_selection")
+    if selection is not None and selection["condition"] in (
+        CONDITION_INPUT_REJECTED,
+        CONDITION_WORKFLOW_INCOMPLETE,
+    ):
+        return False
+    decision = state.get("final_recommendation")
+    if decision is None:
+        return False
+    if decision.decision_status in ("INVALID_INPUT", "INCOMPLETE", "FAILED"):
+        return False
+    if decision.decision_status != "RECOMMENDED":
+        return False
+    if not decision.actions:
+        return False
+    return True
+
+
+def _llm_explanation_node(
+    state: WorkflowState, config: RunnableConfig
+) -> NodeResult:
+    """Add validated LLM enhancement text to the deterministic explanation.
+
+    The deterministic explanation is always built first and always kept. The
+    LLM result only fills the additive ``explanation.llm`` field. Rejected
+    input and incomplete workflows skip the provider call (SKIPPED). Any LLM
+    error or unexpected failure becomes fallback metadata and never fails the
+    workflow.
+    """
+    settings = _llm_settings(config)
+    context = context_from_state(state)
+    explanation = build_explanation(context)
+    if not _llm_is_applicable(state):
+        enhancement = skipped_llm_enhancement(settings)
+    else:
+        try:
+            evidence = _build_llm_evidence(state, explanation)
+            enhancement = enhance_explanation(evidence, settings=settings)
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            logger.error(
+                "workflow_graph llm_explanation_fallback workflow_id=%s "
+                "error_type=%s",
+                state.get("workflow_id"),
+                type(exc).__name__,
+            )
+            enhancement = fallback_llm_enhancement(settings)
+    explanation = explanation.model_copy(update={"llm": enhancement})
+    summary = (
+        f"LLM explanation status {enhancement.status} "
+        f"(provider {enhancement.provider}, model {enhancement.model}); "
+        f"fallback_used={enhancement.fallback_used}, "
+        f"validation_status={enhancement.validation_status}, "
+        f"duration_ms={enhancement.duration_ms}."
+    )
+    return {"explanation": explanation}, "COMPLETED", summary
 
 
 # --- Deterministic routing (Phase 2.2) -------------------------------------
@@ -1160,7 +1369,10 @@ def build_workflow_graph() -> CompiledStateGraph:
     )
     for route_node, handler in ROUTE_NODE_HANDLERS.items():
         graph.add_node(route_node, _traced(route_node, handler))
-        graph.add_edge(route_node, NODE_EXPLANATION_AUDIT)
+        graph.add_edge(route_node, NODE_LLM_EXPLANATION)
+    graph.add_node(
+        NODE_LLM_EXPLANATION, _traced(NODE_LLM_EXPLANATION, _llm_explanation_node)
+    )
     graph.add_node(
         NODE_EXPLANATION_AUDIT, _traced(NODE_EXPLANATION_AUDIT, _explanation_audit_node)
     )
@@ -1176,6 +1388,7 @@ def build_workflow_graph() -> CompiledStateGraph:
         route_after_decision,
         {route_node: route_node for route_node in ROUTE_DESTINATIONS.values()},
     )
+    graph.add_edge(NODE_LLM_EXPLANATION, NODE_EXPLANATION_AUDIT)
     graph.add_edge(NODE_EXPLANATION_AUDIT, END)
 
     return graph.compile()
@@ -1191,6 +1404,7 @@ def run_workflow_graph(
     scenario_id: str | None = None,
     workflow_store: WorkflowStore | None = None,
     audit_store: AuditStore | None = None,
+    llm_settings: LLMSettings | None = None,
 ) -> WorkflowState:
     """Invoke the compiled graph once and return the final graph state."""
     state = build_initial_state(event, scenario_id=scenario_id)
@@ -1199,6 +1413,7 @@ def run_workflow_graph(
             "policy": policy or get_policy(),
             "workflow_store": workflow_store or WORKFLOW_STORE,
             "audit_store": audit_store or AUDIT_STORE,
+            "llm_settings": llm_settings,
         }
     }
     final_state = WORKFLOW_GRAPH.invoke(state, config=config)

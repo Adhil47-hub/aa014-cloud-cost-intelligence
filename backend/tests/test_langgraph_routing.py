@@ -33,6 +33,7 @@ from app.services.workflow_graph import (
     CONDITION_TAG_GAP,
     CONDITION_WORKFLOW_INCOMPLETE,
     NODE_EXPLANATION_AUDIT,
+    NODE_LLM_EXPLANATION,
     NODE_ROUTE_ESCALATION,
     NODE_ROUTE_INPUT_REJECTED,
     NODE_ROUTE_INVESTIGATION,
@@ -115,6 +116,7 @@ def test_scenario_a_normal_path_routes_to_normal_review(policy):
     assert _traced_nodes(state) == [
         *SHARED,
         NODE_ROUTE_NORMAL_REVIEW,
+        NODE_LLM_EXPLANATION,
         NODE_EXPLANATION_AUDIT,
     ]
     assert all(entry["status"] == "COMPLETED" for entry in state["graph_trace"])
@@ -189,6 +191,7 @@ def test_scenario_b_alternate_investigation_path(policy):
     assert _traced_nodes(state) == [
         *SHARED,
         NODE_ROUTE_INVESTIGATION,
+        NODE_LLM_EXPLANATION,
         NODE_EXPLANATION_AUDIT,
     ]
     assert all(entry["status"] == "COMPLETED" for entry in state["graph_trace"])
@@ -256,6 +259,7 @@ def test_scenario_c_escalation_path(policy):
     assert _traced_nodes(state) == [
         *SHARED,
         NODE_ROUTE_ESCALATION,
+        NODE_LLM_EXPLANATION,
         NODE_EXPLANATION_AUDIT,
     ]
     selection = state["route_selection"]
@@ -318,6 +322,7 @@ def test_scenario_d_uses_multi_finding_path_with_all_three_follow_ups(policy):
     assert _traced_nodes(state) == [
         *SHARED,
         NODE_ROUTE_MULTI_FINDING,
+        NODE_LLM_EXPLANATION,
         NODE_EXPLANATION_AUDIT,
     ]
     assert all(entry["status"] == "COMPLETED" for entry in state["graph_trace"])
@@ -432,6 +437,7 @@ def test_missing_owner_plus_moderate_unexplained_variance_prepares_both_follow_u
     assert _traced_nodes(state) == [
         *SHARED,
         NODE_ROUTE_MULTI_FINDING,
+        NODE_LLM_EXPLANATION,
         NODE_EXPLANATION_AUDIT,
     ]
     selection = state["route_selection"]
@@ -592,7 +598,12 @@ def test_every_single_action_uses_its_single_route_with_distinct_facts(
 ):
     state, _, audit_store = _run_event_isolated(make_event(**event_overrides), policy)
 
-    assert _traced_nodes(state) == [*SHARED, expected_node, NODE_EXPLANATION_AUDIT]
+    assert _traced_nodes(state) == [
+        *SHARED,
+        expected_node,
+        NODE_LLM_EXPLANATION,
+        NODE_EXPLANATION_AUDIT,
+    ]
     selection = state["route_selection"]
     assert selection is not None
     assert selection["route"] == expected_route
@@ -674,6 +685,7 @@ def test_multi_action_combinations_prepare_all_follow_ups(
     assert _traced_nodes(state) == [
         *SHARED,
         NODE_ROUTE_MULTI_FINDING,
+        NODE_LLM_EXPLANATION,
         NODE_EXPLANATION_AUDIT,
     ]
     selection = state["route_selection"]
@@ -715,6 +727,7 @@ def test_invalid_input_routes_to_input_rejected(policy, make_event):
     assert _traced_nodes(state) == [
         *SHARED,
         NODE_ROUTE_INPUT_REJECTED,
+        NODE_LLM_EXPLANATION,
         NODE_EXPLANATION_AUDIT,
     ]
     selection = state["route_selection"]
@@ -767,6 +780,7 @@ def test_domain_agent_failure_routes_to_workflow_incomplete(
     assert _traced_nodes(state) == [
         *SHARED,
         NODE_ROUTE_WORKFLOW_INCOMPLETE,
+        NODE_LLM_EXPLANATION,
         NODE_EXPLANATION_AUDIT,
     ]
     selection = state["route_selection"]
@@ -817,11 +831,13 @@ def test_decision_agent_failure_still_routes_and_finalizes(
     assert _traced_nodes(state) == [
         *SHARED,
         NODE_ROUTE_WORKFLOW_INCOMPLETE,
+        NODE_LLM_EXPLANATION,
         NODE_EXPLANATION_AUDIT,
     ]
     trace_statuses = {entry["node"]: entry["status"] for entry in state["graph_trace"]}
     assert trace_statuses["finops_decision"] == "FAILED"
     assert trace_statuses[NODE_ROUTE_WORKFLOW_INCOMPLETE] == "COMPLETED"
+    assert trace_statuses[NODE_LLM_EXPLANATION] == "COMPLETED"
     assert trace_statuses[NODE_EXPLANATION_AUDIT] == "COMPLETED"
     selection = state["route_selection"]
     assert selection is not None
@@ -895,6 +911,7 @@ def test_no_action_and_moderate_growth_use_normal_review_path(
     assert _traced_nodes(state) == [
         *SHARED,
         NODE_ROUTE_NORMAL_REVIEW,
+        NODE_LLM_EXPLANATION,
         NODE_EXPLANATION_AUDIT,
     ]
     selection = state["route_selection"]
@@ -1230,6 +1247,7 @@ def test_audit_route_extension_is_backward_compatible(policy):
         "fallback_status",
         "status",
         "route",
+        "llm",
     }
 
     with_route = build_audit_record(context, policy, route_selection=selection)
@@ -1268,6 +1286,9 @@ def test_api_response_contract_is_unchanged(client):
     assert body["explanation"]["headline"] == (
         "1 recommendation for res-data-lake-07: INVESTIGATE_SPIKE."
     )
+    # Phase 2.3 adds the optional LLM field only; deterministic text is unchanged.
+    assert body["explanation"]["llm"]["status"] == "DISABLED"
+    assert body["explanation"]["llm"]["llm_used"] is False
     assert body["audit_reference"] == f"AUD-{body['workflow_id']}"
 
     audit_record = client.get(f"/api/audit/{body['audit_reference']}")
@@ -1275,6 +1296,8 @@ def test_api_response_contract_is_unchanged(client):
     audit_body = audit_record.json()
     assert audit_body["status"] == "COMPLETED"
     assert audit_body["final_actions"] == ["INVESTIGATE_SPIKE"]
+    assert audit_body["llm"]["status"] == "DISABLED"
+    assert audit_body["llm"]["llm_used"] is False
     assert audit_body["route"] == {
         "condition": CONDITION_LARGE_UNEXPLAINED,
         "route": ROUTE_INVESTIGATION_PATH,

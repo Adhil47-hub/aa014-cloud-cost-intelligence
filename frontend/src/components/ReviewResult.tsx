@@ -1,10 +1,92 @@
-import type { Severity, WorkflowContext } from "../types";
+import type {
+  LLMEnhancement,
+  LLMExplanationContent,
+  Severity,
+  WorkflowContext,
+} from "../types";
 import {
   ActionChip,
   SeverityBadge,
   formatDateTime,
   formatMoney,
 } from "./ui";
+
+function validLlmContent(
+  llm: LLMEnhancement | null | undefined,
+): LLMExplanationContent | null {
+  if (!llm || llm.status !== "SUCCESS" || !llm.content) {
+    return null;
+  }
+  const { summary, reasons, investigation_summary } = llm.content;
+  if (typeof summary !== "string" || summary.trim().length === 0) {
+    return null;
+  }
+  if (
+    typeof investigation_summary !== "string" ||
+    investigation_summary.trim().length === 0
+  ) {
+    return null;
+  }
+  if (!Array.isArray(reasons) || reasons.length === 0) {
+    return null;
+  }
+  if (
+    !reasons.every(
+      (reason) => typeof reason === "string" && reason.trim().length > 0,
+    )
+  ) {
+    return null;
+  }
+  return llm.content;
+}
+
+function llmPresentation(llm: LLMEnhancement | null | undefined): {
+  label: string;
+  className: string;
+  note: string;
+} {
+  if (!llm) {
+    return {
+      label: "Deterministic explanation",
+      className: "neutral",
+      note: "No LLM enhancement metadata is recorded for this run.",
+    };
+  }
+  if (llm.status === "SUCCESS") {
+    if (!validLlmContent(llm)) {
+      return {
+        label: "Deterministic explanation",
+        className: "neutral",
+        note: "The LLM status is SUCCESS but valid enhanced content is missing. The deterministic explanation is shown.",
+      };
+    }
+    return {
+      label: "LLM-enhanced",
+      className: "tag-ok",
+      note: "The LLM rewrote the deterministic findings in clear language. It did not change the recommendation, rules, route, priority, score, evidence or actions.",
+    };
+  }
+  if (llm.status === "DISABLED") {
+    return {
+      label: "LLM disabled",
+      className: "neutral",
+      note: "The controlled LLM enhancement is disabled. The deterministic explanation is shown.",
+    };
+  }
+  if (llm.status === "SKIPPED") {
+    return {
+      label: "LLM skipped",
+      className: "neutral",
+      note: "The LLM enhancement was skipped for this workflow. The deterministic explanation is shown.",
+    };
+  }
+  const category = llm.error_category ? ` (${llm.error_category})` : "";
+  return {
+    label: "Deterministic fallback",
+    className: "tag-missing",
+    note: `LLM enhancement was not used: ${llm.status}${category}. The deterministic explanation is shown.`,
+  };
+}
 
 interface Props {
   workflow: WorkflowContext;
@@ -19,6 +101,9 @@ export function ReviewResult({ workflow, onSelectAudit, children }: Props) {
   const decision = workflow.final_recommendation;
   const explanation = workflow.explanation;
   const currency = workflow.cost_event.currency;
+  const llm = explanation?.llm ?? null;
+  const llmView = llmPresentation(llm);
+  const llmContent = validLlmContent(llm);
 
   return (
     <>
@@ -131,6 +216,41 @@ export function ReviewResult({ workflow, onSelectAudit, children }: Props) {
       {explanation ? (
         <section className="card">
           <h2>Explanation</h2>
+          <p className="muted small">
+            Explanation source:{" "}
+            <span className={`badge ${llmView.className}`}>{llmView.label}</span>
+            {llm ? (
+              <>
+                {" "}
+                <span>
+                  {llm.provider} · {llm.model}
+                  {llm.duration_ms >= 0 ? ` · ${llm.duration_ms.toFixed(2)} ms` : ""}
+                </span>
+              </>
+            ) : null}
+          </p>
+          <p className="muted small">{llmView.note}</p>
+
+          {llmContent ? (
+            <div className="llm-enhancement">
+              <h3>LLM-enhanced summary</h3>
+              <p className="headline">{llmContent.summary}</p>
+              <h3>LLM-enhanced reasons</h3>
+              <ul className="narrative">
+                {llmContent.reasons.map((line, index) => (
+                  <li key={`${index}-${line}`}>{line}</li>
+                ))}
+              </ul>
+              <h3>LLM investigation summary</h3>
+              <p>{llmContent.investigation_summary}</p>
+              <p className="muted small">
+                Enhanced text only. The deterministic recommendation, rules,
+                route, priority, score and evidence are unchanged.
+              </p>
+            </div>
+          ) : null}
+
+          <h3>Deterministic explanation</h3>
           <p className="headline">{explanation.headline}</p>
           <ul className="narrative">
             {explanation.narrative.map((line) => (

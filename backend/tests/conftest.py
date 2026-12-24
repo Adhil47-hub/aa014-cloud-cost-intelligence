@@ -48,6 +48,20 @@ def clean_stores():
     WORKFLOW_STORE.clear()
 
 
+@pytest.fixture(autouse=True)
+def isolated_llm_environment(monkeypatch):
+    """Normal tests never call a real LLM or depend on internet access."""
+    for name in (
+        "LLM_PROVIDER",
+        "LLM_MODEL",
+        "LLM_API_KEY",
+        "LLM_TIMEOUT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LLM_ENABLED", "false")
+    yield
+
+
 @pytest.fixture
 def policy() -> FinOpsPolicy:
     return FinOpsPolicy()

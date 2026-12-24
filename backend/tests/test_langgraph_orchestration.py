@@ -56,7 +56,12 @@ EXPECTED_SHARED_NODES = [
     "finops_decision",
 ]
 
-EXPECTED_NODES = [*EXPECTED_SHARED_NODES, *ROUTE_NODES, "explanation_audit"]
+EXPECTED_NODES = [
+    *EXPECTED_SHARED_NODES,
+    *ROUTE_NODES,
+    "llm_explanation",
+    "explanation_audit",
+]
 
 EXPECTED_FIXED_EDGES = [
     ("__start__", "context"),
@@ -65,8 +70,9 @@ EXPECTED_FIXED_EDGES = [
     ("variance", "ownership_tagging"),
     ("ownership_tagging", "budget_change"),
     ("budget_change", "finops_decision"),
+    ("llm_explanation", "explanation_audit"),
     ("explanation_audit", "__end__"),
-    *[(node, "explanation_audit") for node in ROUTE_NODES],
+    *[(node, "llm_explanation") for node in ROUTE_NODES],
 ]
 
 EXPECTED_CONDITIONAL_EDGES = [("finops_decision", node) for node in ROUTE_NODES]
@@ -135,6 +141,7 @@ def test_public_workflow_invocation_uses_compiled_graph(
     expected_trace = [
         *EXPECTED_SHARED_NODES,
         "route_normal_review",
+        "llm_explanation",
         "explanation_audit",
     ]
     assert [entry["node"] for entry in captured["state"]["graph_trace"]] == expected_trace
@@ -153,6 +160,7 @@ def test_valid_workflow_executes_shared_nodes_and_selected_route(policy):
     assert [entry["node"] for entry in trace] == [
         *EXPECTED_SHARED_NODES,
         "route_multi_finding",
+        "llm_explanation",
         "explanation_audit",
     ]
     assert all(entry["status"] == "COMPLETED" for entry in trace)
@@ -274,11 +282,13 @@ def test_invalid_input_preserves_skip_and_finalize_behavior(policy, make_event):
         "budget_change": "SKIPPED",
         "finops_decision": "COMPLETED",
         "route_input_rejected": "COMPLETED",
+        "llm_explanation": "COMPLETED",
         "explanation_audit": "COMPLETED",
     }
     assert [entry["node"] for entry in state["graph_trace"]] == [
         *EXPECTED_SHARED_NODES,
         "route_input_rejected",
+        "llm_explanation",
         "explanation_audit",
     ]
     assert state["variance_metrics"] is None
@@ -322,6 +332,7 @@ def test_domain_agent_failure_keeps_failed_incomplete_and_finalizes(
     assert statuses["budget_change"] == "COMPLETED"
     assert statuses["finops_decision"] == "COMPLETED"
     assert statuses["route_workflow_incomplete"] == "COMPLETED"
+    assert statuses["llm_explanation"] == "COMPLETED"
     assert statuses["explanation_audit"] == "COMPLETED"
     assert any("Variance Agent failed" in error for error in state["errors"])
     assert any("R90_WORKFLOW_INCOMPLETE" in error for error in state["errors"])
@@ -360,12 +371,13 @@ def test_workflow_and_audit_stores_receive_completed_result(policy):
     assert record.fallback_status == "NONE"
 
 
-def test_conditional_routing_added_without_llm_rag_vector_db_or_mcp():
+def test_graph_routing_keeps_no_rag_vector_db_or_mcp():
     source = GRAPH_SOURCE.read_text(encoding="utf-8")
     assert "add_conditional_edges" in source
     assert "def evaluate_route" in source
     assert "def route_after_decision" in source
     assert "route_context" in source
+    assert "llm_explanation" in source
     assert "ROUTE_ACTION_PRECEDENCE" not in source
     assert "MemorySaver" not in source
     assert "checkpointer" not in source

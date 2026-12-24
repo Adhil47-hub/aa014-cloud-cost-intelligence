@@ -17,6 +17,11 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
+      LLM_ENABLED: ${LLM_ENABLED:-false}
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LLM_MODEL: ${LLM_MODEL:-gemini-3.5-flash-lite}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_TIMEOUT: ${LLM_TIMEOUT:-30}
       # Deterministic FinOps policy (defaults match app/config.py).
       AA014_MEDIUM_VARIANCE_PERCENT: ${AA014_MEDIUM_VARIANCE_PERCENT:-20}
       AA014_HIGH_VARIANCE_PERCENT: ${AA014_HIGH_VARIANCE_PERCENT:-50}

@@ -120,6 +120,37 @@ export interface DecisionOutput {
   automated_shutdown: boolean;
 }
 
+export type LLMStatus =
+  | "SUCCESS"
+  | "DISABLED"
+  | "SKIPPED"
+  | "UNAVAILABLE"
+  | "FAILED"
+  | "INVALID_OUTPUT";
+
+export type LLMValidationStatus = "PASSED" | "FAILED" | "NOT_RUN";
+
+export interface LLMExplanationContent {
+  summary: string;
+  reasons: string[];
+  investigation_summary: string;
+}
+
+export interface LLMExecutionMetadata {
+  llm_used: boolean;
+  provider: string;
+  model: string;
+  status: LLMStatus;
+  fallback_used: boolean;
+  validation_status: LLMValidationStatus;
+  duration_ms: number;
+  error_category: string | null;
+}
+
+export interface LLMEnhancement extends LLMExecutionMetadata {
+  content: LLMExplanationContent | null;
+}
+
 export interface Explanation {
   headline: string;
   narrative: string[];
@@ -127,6 +158,7 @@ export interface Explanation {
   evidence: EvidenceItem[];
   limitations: string[];
   guardrails: string[];
+  llm?: LLMEnhancement | null;
 }
 
 export interface AgentTrace {
@@ -175,6 +207,13 @@ export interface AuditRecord {
   errors: string[];
   fallback_status: string;
   status: string;
+  route?: {
+    condition: string;
+    route: string;
+    destination: string;
+    reason: string;
+  } | null;
+  llm?: LLMExecutionMetadata | null;
 }
 
 export interface FinOpsPolicy {

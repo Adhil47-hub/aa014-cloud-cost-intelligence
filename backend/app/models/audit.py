@@ -7,6 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from app.models.llm import LLMExecutionMetadata
+
 
 class AuditRoute(BaseModel):
     """Optional route information recorded for one workflow execution."""
@@ -36,3 +38,4 @@ class AuditRecord(BaseModel):
     fallback_status: str = "NONE"
     status: str = "COMPLETED"
     route: AuditRoute | None = None
+    llm: LLMExecutionMetadata | None = None

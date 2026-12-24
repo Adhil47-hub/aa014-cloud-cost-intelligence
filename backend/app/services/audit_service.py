@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from app.config import FinOpsPolicy, get_policy
 from app.models.audit import AuditRecord, AuditRoute
+from app.models.llm import LLMExecutionMetadata
 from app.models.workflow_context import WorkflowContext
 from app.services.stores import AUDIT_STORE, AuditStore
 
@@ -26,6 +27,15 @@ def _audit_route(route_selection: Mapping[str, str] | None) -> AuditRoute | None
         route=route_selection["route"],
         destination=route_selection["destination"],
         reason=route_selection["reason"],
+    )
+
+
+def _audit_llm(context: WorkflowContext) -> LLMExecutionMetadata | None:
+    """Safe LLM metadata only; never prompts, keys, headers or raw responses."""
+    if context.explanation is None or context.explanation.llm is None:
+        return None
+    return LLMExecutionMetadata.model_validate(
+        context.explanation.llm.model_dump(exclude={"content"})
     )
 
 
@@ -79,6 +89,7 @@ def build_audit_record(
         fallback_status=fallback_status,
         status=context.status,
         route=_audit_route(route_selection),
+        llm=_audit_llm(context),
     )
 
 

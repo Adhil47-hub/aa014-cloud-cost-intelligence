@@ -26,6 +26,7 @@ export function AuditTrail({ records, selectedAuditId, onSelect }: Props) {
                 <th>Executed</th>
                 <th>Actions</th>
                 <th>Rules</th>
+                <th>LLM</th>
                 <th>Status</th>
               </tr>
             </thead>
@@ -43,6 +44,7 @@ export function AuditTrail({ records, selectedAuditId, onSelect }: Props) {
                   <td>{formatDateTime(record.executed_at)}</td>
                   <td>{record.final_actions.join(", ") || "none"}</td>
                   <td className="small">{record.triggered_rules.join(", ") || "none"}</td>
+                  <td className="small">{record.llm ? record.llm.status : "—"}</td>
                   <td>
                     <span
                       className={

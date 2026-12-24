@@ -472,6 +472,12 @@ function buildFlow(
         state: "idle",
       },
       {
+        title: "LLM explanation enhancement",
+        detail:
+          "Optional controlled LLM summary of the deterministic findings. Output is validated. Any failure uses the deterministic explanation.",
+        state: "idle",
+      },
+      {
         title: "Explanation",
         detail:
           "Built from the workflow context only. It never adds evidence that the agents did not produce.",
@@ -599,6 +605,69 @@ function buildFlow(
         ? "completed"
         : "not_executed",
   });
+
+  const llm = workflow.explanation?.llm ?? null;
+  if (!llm) {
+    stages.push({
+      title: "LLM explanation enhancement",
+      detail:
+        "No LLM enhancement metadata was recorded for this run. The deterministic explanation is shown.",
+      state: "not_executed",
+    });
+  } else if (llm.status === "SUCCESS") {
+    const content = llm.content;
+    const hasValidContent =
+      content !== null &&
+      content !== undefined &&
+      typeof content.summary === "string" &&
+      content.summary.trim().length > 0 &&
+      typeof content.investigation_summary === "string" &&
+      content.investigation_summary.trim().length > 0 &&
+      Array.isArray(content.reasons) &&
+      content.reasons.length > 0 &&
+      content.reasons.every(
+        (reason) => typeof reason === "string" && reason.trim().length > 0,
+      );
+    if (!hasValidContent) {
+      stages.push({
+        title: "LLM explanation enhancement",
+        detail:
+          "LLM status is SUCCESS but valid enhanced content is missing. The deterministic explanation is preserved.",
+        state: "failed",
+      });
+    } else {
+      const duration =
+        typeof llm.duration_ms === "number" && Number.isFinite(llm.duration_ms)
+          ? llm.duration_ms.toFixed(2)
+          : "0.00";
+      stages.push({
+        title: "LLM explanation enhancement",
+        detail: `LLM-enhanced explanation from ${llm.provider} (${llm.model}) in ${duration} ms. Output validation passed. The deterministic fields are unchanged.`,
+        state: "completed",
+      });
+    }
+  } else if (llm.status === "DISABLED") {
+    stages.push({
+      title: "LLM explanation enhancement",
+      detail:
+        "LLM disabled. The deterministic explanation is used and no provider call is made.",
+      state: "not_executed",
+    });
+  } else if (llm.status === "SKIPPED") {
+    stages.push({
+      title: "LLM explanation enhancement",
+      detail:
+        "LLM enhancement skipped for this workflow because no valid recommendation was produced. The deterministic explanation is used and no provider call is made.",
+      state: "not_executed",
+    });
+  } else {
+    const category = llm.error_category ? ` (${llm.error_category})` : "";
+    stages.push({
+      title: "LLM explanation enhancement",
+      detail: `Deterministic fallback used: LLM status ${llm.status}${category}. The deterministic explanation is preserved.`,
+      state: "failed",
+    });
+  }
 
   stages.push({
     title: "Explanation",
