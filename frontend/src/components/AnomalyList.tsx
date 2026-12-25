@@ -21,45 +21,70 @@ export function AnomalyList({
   return (
     <aside className="sidebar">
       <section className="card">
-        <h2>Cost anomalies</h2>
-        <p className="muted small">Seeded cost snapshots for the review period.</p>
-        <ul className="anomaly-list">
-          {anomalies.map((anomaly) => {
-            const event = anomaly.event;
-            const variance =
-              ((event.current_cost - event.baseline_cost) / event.baseline_cost) *
-              100;
-            const direction = variance >= 0 ? "up" : "down";
-            return (
-              <li key={anomaly.resource_id}>
-                <button
-                  type="button"
-                  className={`anomaly-item ${
-                    selectedResourceId === anomaly.resource_id ? "selected" : ""
-                  }`}
-                  onClick={() => onSelect(anomaly.resource_id)}
-                >
-                  <span className="anomaly-name">{anomaly.resource_name}</span>
-                  <span className="muted small">
-                    {anomaly.resource_type} · {anomaly.resource_id}
-                  </span>
-                  <span className="anomaly-numbers">
-                    <span>{formatMoney(event.current_cost, event.currency)}</span>
-                    <span className={`variance ${direction}`}>
-                      {formatSignedPercent(variance)}
+        <h2>Cost snapshots</h2>
+        <p className="muted small">
+          Seeded cost snapshots for review. Select one to see its details.
+        </p>
+        {anomalies.length === 0 ? (
+          <p className="muted small">No cost snapshots are available.</p>
+        ) : (
+          <ul className="anomaly-list">
+            {anomalies.map((anomaly) => {
+              const event = anomaly.event;
+              const variance =
+                event.baseline_cost > 0
+                  ? ((event.current_cost - event.baseline_cost) /
+                      event.baseline_cost) *
+                    100
+                  : null;
+              const direction = variance !== null && variance >= 0 ? "up" : "down";
+              const selected = selectedResourceId === anomaly.resource_id;
+              return (
+                <li key={anomaly.resource_id}>
+                  <button
+                    type="button"
+                    className={`anomaly-item ${selected ? "selected" : ""}`}
+                    aria-pressed={selected}
+                    onClick={() => onSelect(anomaly.resource_id)}
+                  >
+                    <span className="anomaly-name">{anomaly.resource_name}</span>
+                    <span className="muted small">
+                      {anomaly.resource_type} · {anomaly.resource_id}
                     </span>
-                  </span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+                    <span className="anomaly-numbers">
+                      <span>
+                        <span className="anomaly-number-label">Current</span>{" "}
+                        {formatMoney(event.current_cost, event.currency)}
+                      </span>
+                      {variance !== null ? (
+                        <span className={`variance ${direction}`}>
+                          {formatSignedPercent(variance)}
+                        </span>
+                      ) : (
+                        <span className="muted">Variance unavailable</span>
+                      )}
+                    </span>
+                    <span className="anomaly-numbers">
+                      <span>
+                        <span className="anomaly-number-label">Baseline</span>{" "}
+                        {formatMoney(event.baseline_cost, event.currency)}
+                      </span>
+                    </span>
+                    <span className="anomaly-owner muted small">
+                      Owner: {event.owner ?? "Not recorded"}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </section>
 
       <section className="card">
         <h2>Sample scenarios</h2>
         <p className="muted small">
-          Each scenario runs the full workflow with seeded input.
+          Run a complete review with seeded input.
         </p>
         <ul className="scenario-list">
           {scenarios.map((scenario) => (

@@ -20,6 +20,22 @@ await build({
       import { renderToStaticMarkup } from "react-dom/server";
       import { ReviewResult } from "./src/components/ReviewResult.tsx";
       import { WorkflowConsole } from "./src/components/WorkflowConsole.tsx";
+      import { RecentReviews } from "./src/components/RecentReviews.tsx";
+      import { AuditDetail, AuditTrail } from "./src/components/AuditTrail.tsx";
+
+      export function renderRecent(props) {
+        return renderToStaticMarkup(React.createElement(RecentReviews, props));
+      }
+
+      export function renderAuditTrail(props) {
+        return renderToStaticMarkup(React.createElement(AuditTrail, props));
+      }
+
+      export function renderAuditDetail(record) {
+        return renderToStaticMarkup(
+          React.createElement(AuditDetail, { record, onClear: () => {} }),
+        );
+      }
 
       export function render(workflow, policy) {
         return renderToStaticMarkup(
@@ -43,11 +59,13 @@ await build({
   platform: "node",
   format: "cjs",
   jsx: "automatic",
+  define: { "import.meta.env": "{}" },
   outfile,
   logLevel: "silent",
 });
 
-const { render, renderResult } = createRequire(import.meta.url)(outfile);
+const { render, renderResult, renderRecent, renderAuditTrail, renderAuditDetail } =
+  createRequire(import.meta.url)(outfile);
 
 after(async () => {
   await rm(outdir, { recursive: true, force: true });
@@ -437,19 +455,17 @@ test("LLM-enhanced review result shows enhanced text and keeps the deterministic
     }),
   );
 
-  assert.match(html, /LLM-enhanced/);
   assert.match(html, /The deterministic route is normal_review_path\./);
   assert.match(html, /R06 records an approved planned change\./);
   assert.match(html, /No investigation follow-up applies\./);
   assert.match(html, /Deterministic explanation/);
   assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
-  assert.match(
-    html,
-    /did not change the recommendation, rules, route, priority, score, evidence or actions/,
-  );
+  assert.doesNotMatch(html, /gemini/i);
+  assert.doesNotMatch(html, /LLM/);
+  assert.doesNotMatch(html, /technical-details/);
 });
 
-test("LLM fallback review result shows fallback status and no enhanced text", () => {
+test("LLM fallback review result shows a business message and no technical status", () => {
   const html = renderResult(
     makeWorkflow({
       explanation: explanationWithLlm({
@@ -464,13 +480,21 @@ test("LLM fallback review result shows fallback status and no enhanced text", ()
     }),
   );
 
-  assert.match(html, /Deterministic fallback/);
-  assert.match(html, /INVALID_OUTPUT \(MALFORMED_JSON\)/);
+  assert.match(
+    html,
+    /A clearer plain-language summary is not available for this review\. The deterministic explanation is shown below\./,
+  );
+  assert.match(html, /Deterministic explanation/);
   assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
-  assert.doesNotMatch(html, /LLM-enhanced summary/);
+  assert.doesNotMatch(
+    html,
+    /INVALID_OUTPUT|MALFORMED_JSON|Deterministic fallback/,
+  );
+  assert.doesNotMatch(html, /gemini/i);
+  assert.doesNotMatch(html, /LLM/);
 });
 
-test("disabled LLM review result shows LLM disabled and deterministic explanation", () => {
+test("disabled LLM review result shows a business message and deterministic explanation", () => {
   const html = renderResult(
     makeWorkflow({
       explanation: explanationWithLlm({
@@ -484,10 +508,14 @@ test("disabled LLM review result shows LLM disabled and deterministic explanatio
     }),
   );
 
-  assert.match(html, /LLM disabled/);
-  assert.match(html, /The deterministic explanation is shown\./);
+  assert.match(
+    html,
+    /A clearer plain-language summary is not available for this review\. The deterministic explanation is shown below\./,
+  );
+  assert.match(html, /Deterministic explanation/);
   assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
-  assert.doesNotMatch(html, /LLM-enhanced summary/);
+  assert.doesNotMatch(html, /LLM disabled|DISABLED/);
+  assert.doesNotMatch(html, /LLM/);
 });
 
 test("skipped LLM console stage shows NOT EXECUTED with skipped detail", () => {
@@ -515,7 +543,7 @@ test("skipped LLM console stage shows NOT EXECUTED with skipped detail", () => {
   );
 });
 
-test("UNAVAILABLE review result shows fallback and deterministic explanation", () => {
+test("UNAVAILABLE review result shows a business message and deterministic explanation", () => {
   const html = renderResult(
     makeWorkflow({
       explanation: explanationWithLlm({
@@ -530,13 +558,16 @@ test("UNAVAILABLE review result shows fallback and deterministic explanation", (
     }),
   );
 
-  assert.match(html, /Deterministic fallback/);
-  assert.match(html, /UNAVAILABLE \(TIMEOUT\)/);
+  assert.match(
+    html,
+    /A clearer plain-language summary is not available for this review\. The deterministic explanation is shown below\./,
+  );
   assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
-  assert.doesNotMatch(html, /LLM-enhanced summary/);
+  assert.doesNotMatch(html, /UNAVAILABLE|TIMEOUT|Deterministic fallback/);
+  assert.doesNotMatch(html, /LLM/);
 });
 
-test("FAILED AUTH_ERROR review result shows fallback and deterministic explanation", () => {
+test("FAILED AUTH_ERROR review result shows a business message and deterministic explanation", () => {
   const html = renderResult(
     makeWorkflow({
       explanation: explanationWithLlm({
@@ -551,10 +582,13 @@ test("FAILED AUTH_ERROR review result shows fallback and deterministic explanati
     }),
   );
 
-  assert.match(html, /Deterministic fallback/);
-  assert.match(html, /FAILED \(AUTH_ERROR\)/);
+  assert.match(
+    html,
+    /A clearer plain-language summary is not available for this review\. The deterministic explanation is shown below\./,
+  );
   assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
-  assert.doesNotMatch(html, /LLM-enhanced summary/);
+  assert.doesNotMatch(html, /AUTH_ERROR|FAILED|Deterministic fallback/);
+  assert.doesNotMatch(html, /LLM/);
 });
 
 test("SUCCESS with null content does not show an LLM-enhanced badge or text", () => {
@@ -569,13 +603,17 @@ test("SUCCESS with null content does not show an LLM-enhanced badge or text", ()
   );
 
   assert.doesNotMatch(html, /LLM-enhanced/);
-  assert.match(html, /valid enhanced content is missing/);
+  assert.match(
+    html,
+    /A clearer plain-language summary is not available for this review\. The standard explanation is shown below\./,
+  );
   assert.match(html, /Deterministic explanation/);
   assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
-  assert.doesNotMatch(html, /LLM-enhanced summary/);
+  assert.doesNotMatch(html, /SUCCESS/);
+  assert.doesNotMatch(html, /LLM/);
 });
 
-test("SKIPPED review result shows skipped status and deterministic explanation", () => {
+test("SKIPPED review result shows a business message and deterministic explanation", () => {
   const html = renderResult(
     makeWorkflow({
       explanation: explanationWithLlm({
@@ -590,8 +628,403 @@ test("SKIPPED review result shows skipped status and deterministic explanation",
     }),
   );
 
-  assert.match(html, /LLM skipped/);
-  assert.match(html, /The deterministic explanation is shown\./);
+  assert.match(
+    html,
+    /A clearer plain-language summary is not available for this review\. The deterministic explanation is shown below\./,
+  );
+  assert.match(html, /Deterministic explanation/);
   assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
-  assert.doesNotMatch(html, /LLM-enhanced summary/);
+  assert.doesNotMatch(html, /LLM skipped|SKIPPED/);
+  assert.doesNotMatch(html, /LLM/);
+});
+
+function recommendedDecision(actions, overrides = {}) {
+  return {
+    decision_status: "RECOMMENDED",
+    is_actionable: true,
+    actions,
+    triggered_rules: ["R01_OWNER_MISSING"],
+    reasons: ["R01_OWNER_MISSING: No owner is recorded."],
+    evidence: [],
+    rule_evaluations: [
+      {
+        rule_id: "R01_OWNER_MISSING",
+        description: "Resource has no recorded owner.",
+        triggered: true,
+        action: "TAGGING_FIX",
+        reason: "No owner is recorded for res-test-1.",
+      },
+    ],
+    priority: "HIGH",
+    score: 95,
+    guardrails: [
+      "G01: This workflow only recommends a review route. It never shuts down, resizes, stops or otherwise modifies a cloud resource.",
+    ],
+    automated_shutdown: false,
+    ...overrides,
+  };
+}
+
+test("simultaneous findings show every action and next step in backend order", () => {
+  const html = renderResult(
+    makeWorkflow({
+      final_recommendation: recommendedDecision([
+        "TAGGING_FIX",
+        "BUDGET_ESCALATION",
+        "INVESTIGATE_SPIKE",
+      ]),
+      explanation: explanationWithLlm({
+        ...llmBase,
+        content: llmContent,
+      }),
+    }),
+  );
+
+  assert.match(html, /Cost Review Result/);
+  assert.match(html, /priority-badge">High</);
+
+  const titles = [
+    "Fix ownership and allocation tags",
+    "Escalate the budget breach",
+    "Investigate the unexplained cost increase",
+  ];
+  let previous = -1;
+  for (const title of titles) {
+    const index = html.indexOf(title);
+    assert.ok(index > previous, `expected "${title}" in backend action order`);
+    previous = index;
+  }
+  assert.match(
+    html,
+    /Assign an owner and add the missing allocation tags, then review again\./,
+  );
+  assert.match(
+    html,
+    /Escalate the budget breach to the appropriate budget owner\./,
+  );
+  assert.match(
+    html,
+    /Investigate the unexplained cost increase with the resource owner\./,
+  );
+  assert.match(
+    html,
+    /This is a recommendation\. No cloud resource or budget is automatically changed\./,
+  );
+  assert.match(html, /Why this recommendation\?/);
+  assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
+  assert.doesNotMatch(html, /gemini-3\.5-flash-lite/);
+});
+
+test("invalid input shows the validation outcome and no recommendation", () => {
+  const html = renderResult(
+    makeWorkflow({
+      status: "INVALID_INPUT",
+      validated_event: null,
+      validation_result: {
+        is_valid: false,
+        errors: ["baseline_cost must be greater than zero."],
+        warnings: [],
+        checked_fields: [],
+        period_days: 30,
+      },
+      final_recommendation: {
+        decision_status: "INVALID_INPUT",
+        is_actionable: false,
+        actions: [],
+        triggered_rules: ["R00_INPUT_VALIDATION_FAILED"],
+        reasons: [
+          "R00_INPUT_VALIDATION_FAILED: baseline_cost must be greater than zero.",
+        ],
+        evidence: [],
+        rule_evaluations: [],
+        priority: "LOW",
+        score: 0,
+        guardrails: [],
+        automated_shutdown: false,
+      },
+      explanation: null,
+    }),
+  );
+
+  assert.match(html, /Input validation failed/);
+  assert.match(html, /baseline_cost must be greater than zero\./);
+  assert.doesNotMatch(html, /What to do next/);
+  assert.doesNotMatch(html, /Fix ownership and allocation tags/);
+});
+
+test("incomplete workflow is clearly distinguished from a completed review", () => {
+  const html = renderResult(
+    makeWorkflow({
+      status: "PENDING",
+      final_recommendation: null,
+      explanation: null,
+    }),
+  );
+
+  assert.match(html, /Cost Review Result/);
+  assert.match(html, /Review incomplete/);
+  assert.match(html, /no recommendation is available/i);
+  assert.doesNotMatch(html, /What to do next/);
+  assert.doesNotMatch(html, /Fix ownership and allocation tags/);
+});
+
+function makeSummary(overrides = {}) {
+  return {
+    workflow_id: "WF-OLD",
+    scenario_id: null,
+    resource_id: "res-1",
+    resource_name: "vm-old",
+    status: "COMPLETED",
+    decision_status: "RECOMMENDED",
+    actions: ["OWNER_REVIEW"],
+    priority: "MEDIUM",
+    triggered_rules: ["R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE"],
+    submitted_at: "2026-12-01T10:00:00Z",
+    completed_at: "2026-12-01T10:00:01Z",
+    audit_reference: "AUD-WF-OLD",
+    ...overrides,
+  };
+}
+
+const recentProps = {
+  loading: false,
+  error: null,
+  openingId: null,
+  selectedWorkflowId: null,
+  onOpen: () => {},
+  onRefresh: () => {},
+  onStartReview: () => {},
+};
+
+test("recent reviews sorts newest first, uses plain labels, and states the in-memory limit", () => {
+  const html = renderRecent({
+    ...recentProps,
+    summaries: [
+      makeSummary({
+        workflow_id: "WF-OLDEST",
+        resource_name: "old-vm",
+        submitted_at: "2026-12-01T08:00:00Z",
+        completed_at: "2026-12-01T08:00:01Z",
+      }),
+      makeSummary({
+        workflow_id: "WF-NEWEST",
+        resource_name: "new-vm",
+        submitted_at: "2026-12-03T08:00:00Z",
+        completed_at: "2026-12-03T08:00:01Z",
+      }),
+      makeSummary({
+        workflow_id: "WF-INVALID",
+        resource_name: "bad-vm",
+        status: "INVALID_INPUT",
+        decision_status: "INVALID_INPUT",
+        actions: [],
+        submitted_at: "2026-12-02T10:00:00Z",
+        completed_at: "2026-12-02T10:00:01Z",
+      }),
+      makeSummary({
+        workflow_id: "WF-PENDING",
+        resource_name: "pending-vm",
+        status: "PENDING",
+        decision_status: null,
+        actions: [],
+        completed_at: null,
+        submitted_at: "2026-12-02T12:00:00Z",
+      }),
+    ],
+  });
+
+  const newest = html.indexOf("new-vm");
+  const pending = html.indexOf("pending-vm");
+  const invalid = html.indexOf("bad-vm");
+  const oldest = html.indexOf("old-vm");
+  assert.ok(newest > -1, "newest review was not rendered");
+  assert.ok(newest < pending && pending < invalid && invalid < oldest);
+  assert.match(
+    html,
+    /Review history is held in memory for this server session and clears when the API restarts\./,
+  );
+  assert.match(html, /not private user history/);
+  assert.match(html, /Completed/);
+  assert.match(html, /Input validation failed/);
+  assert.match(html, /Pending/);
+  assert.match(html, /Owner review/);
+  assert.match(html, /Open Review/);
+  assert.doesNotMatch(html, /OWNER_REVIEW/);
+  assert.doesNotMatch(html, /INVALID_INPUT/);
+});
+
+test("recent reviews shows loading, error, empty, opening, and selected states", () => {
+  const loadingHtml = renderRecent({
+    ...recentProps,
+    loading: true,
+    summaries: [],
+  });
+  assert.match(loadingHtml, /Loading recent reviews\.\.\./);
+  assert.match(loadingHtml, /Review history is held in memory/);
+
+  const errorHtml = renderRecent({
+    ...recentProps,
+    error: "Unknown workflow WF-GONE",
+    summaries: [],
+  });
+  assert.match(errorHtml, /Cannot load recent reviews: Unknown workflow WF-GONE/);
+  assert.match(errorHtml, /role="alert"/);
+
+  const emptyHtml = renderRecent({ ...recentProps, summaries: [] });
+  assert.match(emptyHtml, /No reviews yet/);
+  assert.match(emptyHtml, /Start a Cost Review/);
+
+  const openingHtml = renderRecent({
+    ...recentProps,
+    openingId: "WF-OLD",
+    summaries: [makeSummary()],
+  });
+  assert.match(openingHtml, /Opening\.\.\./);
+  assert.match(openingHtml, /disabled/);
+
+  const selectedHtml = renderRecent({
+    ...recentProps,
+    selectedWorkflowId: "WF-OLD",
+    summaries: [makeSummary()],
+  });
+  assert.match(selectedHtml, /review-history-item selected/);
+  assert.match(selectedHtml, /Selected/);
+});
+
+function makeAuditRecord(overrides = {}) {
+  return {
+    audit_id: "AUD-WF-TEST0001",
+    workflow_id: "WF-TEST0001",
+    scenario_id: "A_EXPECTED_GROWTH",
+    executed_at: "2026-11-30T10:00:02Z",
+    input_reference: { cost_event: costEvent },
+    input_hash: "abc123",
+    policy: { required_tags: ["team"] },
+    agent_sequence: ["Cost Intake Agent", "Variance Agent"],
+    agent_outputs: {
+      "Cost Intake Agent": {
+        step: 1,
+        status: "COMPLETED",
+        summary: "Validated input.",
+        output: { is_valid: true },
+        duration_ms: 2.5,
+      },
+    },
+    triggered_rules: ["R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE"],
+    final_actions: ["OWNER_REVIEW"],
+    explanation_summary: "1 recommendation for res-test-1: OWNER_REVIEW.",
+    errors: [],
+    fallback_status: "NONE",
+    status: "COMPLETED",
+    route: {
+      condition: "decision_status",
+      route: "normal_review_path",
+      destination: "explanation",
+      reason: "Valid recommendation produced.",
+    },
+    llm: llmBase,
+    ...overrides,
+  };
+}
+
+test("audit detail shows workflow reference, sequence, outputs, rules, recommendation, routing, and safe metadata", () => {
+  const html = renderAuditDetail(makeAuditRecord());
+
+  assert.match(html, /Audit record detail/);
+  assert.match(html, /AUD-WF-TEST0001/);
+  assert.match(html, /WF-TEST0001/);
+  assert.match(html, /A_EXPECTED_GROWTH/);
+  assert.match(html, /Completed/);
+  assert.match(html, /Cost Intake Agent/);
+  assert.match(html, /Validated input\./);
+  assert.match(html, /R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE/);
+  assert.match(html, /Owner review/);
+  assert.match(html, /normal_review_path/);
+  assert.match(html, /gemini-3\.5-flash-lite/);
+  assert.match(html, /Input hash/);
+  assert.match(html, /1 recommendation for res-test-1: OWNER_REVIEW\./);
+});
+
+test("audit detail handles missing routing, output, and AI metadata clearly", () => {
+  const html = renderAuditDetail(
+    makeAuditRecord({
+      route: null,
+      llm: null,
+      final_actions: [],
+      triggered_rules: [],
+      agent_sequence: [],
+      agent_outputs: {},
+      explanation_summary: "",
+      errors: ["agent failed"],
+      fallback_status: "AGENT_FAILURE",
+      status: "FAILED",
+    }),
+  );
+
+  assert.match(html, /No recommendation was recorded/);
+  assert.match(html, /No explanation summary was recorded/);
+  assert.match(html, /No triggered rules were recorded/);
+  assert.match(html, /No agent sequence was recorded/);
+  assert.match(html, /No agent outputs were recorded/);
+  assert.match(html, /No conditional routing information was recorded/);
+  assert.match(html, /No AI explanation metadata was recorded/);
+  assert.match(html, /Agent failure/);
+  assert.match(html, /agent failed/);
+});
+
+test("audit trail marks the selected record and shows detail loading before the fetch resolves", () => {
+  const props = {
+    loading: false,
+    error: null,
+    onSelect: () => {},
+    onRetry: () => {},
+  };
+  const selected = renderAuditTrail({
+    ...props,
+    records: [makeAuditRecord()],
+    selectedAuditId: "AUD-WF-TEST0001",
+  });
+  assert.match(selected, /selected-row/);
+  assert.match(selected, /aria-pressed="true"/);
+  assert.match(selected, /Loading audit record AUD-WF-TEST0001\.\.\./);
+
+  const empty = renderAuditTrail({
+    ...props,
+    records: [],
+    selectedAuditId: null,
+  });
+  assert.match(empty, /No audit records yet/);
+  assert.match(empty, /Select an audit record to see its full detail/);
+
+  const failed = renderAuditTrail({
+    ...props,
+    records: [],
+    error: "API unavailable",
+    selectedAuditId: null,
+  });
+  assert.match(failed, /Cannot load audit records: API unavailable/);
+});
+
+test("advanced console shows provider, model, validation, and fallback metadata", () => {
+  const html = render(
+    makeWorkflow({
+      explanation: explanationWithLlm({
+        ...llmBase,
+        llm_used: false,
+        status: "FAILED",
+        fallback_used: true,
+        validation_status: "NOT_RUN",
+        error_category: "AUTH_ERROR",
+        content: null,
+      }),
+    }),
+    policy,
+  );
+
+  assert.match(html, /Gemini explanation metadata/);
+  assert.match(html, /<dd>gemini<\/dd>/);
+  assert.match(html, /<dd>gemini-3\.5-flash-lite<\/dd>/);
+  assert.match(html, /<dd>AUTH_ERROR<\/dd>/);
+  assert.match(html, /<dd>NOT_RUN<\/dd>/);
+  assert.match(html, /<dd>FAILED<\/dd>/);
 });

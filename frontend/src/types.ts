@@ -191,6 +191,21 @@ export interface WorkflowContext {
   completed_at: string | null;
 }
 
+export interface WorkflowSummary {
+  workflow_id: string;
+  scenario_id: string | null;
+  resource_id: string;
+  resource_name: string;
+  status: WorkflowStatus;
+  decision_status: string | null;
+  actions: ActionType[];
+  priority: Severity | null;
+  triggered_rules: string[];
+  submitted_at: string;
+  completed_at: string | null;
+  audit_reference: string | null;
+}
+
 export interface AuditRecord {
   audit_id: string;
   workflow_id: string;

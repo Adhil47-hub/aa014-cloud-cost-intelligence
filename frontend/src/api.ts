@@ -5,6 +5,7 @@ import type {
   FinOpsPolicy,
   ScenarioSummary,
   WorkflowContext,
+  WorkflowSummary,
 } from "./types";
 
 // Backend origin configured at build time (for example on Vercel). When it is
@@ -53,7 +54,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify(event),
     }),
-  workflows: () => request<WorkflowContext[]>("/workflows"),
+  workflows: () => request<WorkflowSummary[]>("/workflows"),
   workflow: (workflowId: string) => request<WorkflowContext>(`/workflows/${workflowId}`),
   auditRecords: () => request<AuditRecord[]>("/audit"),
   auditRecord: (auditId: string) => request<AuditRecord>(`/audit/${auditId}`),

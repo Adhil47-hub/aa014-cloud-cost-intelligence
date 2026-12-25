@@ -63,6 +63,10 @@ const AGENTS: AgentInfo[] = [
 
 const DECISION_AGENT_NAME = "FinOps Decision Agent";
 
+// Base score by variance severity (backend PRIORITY_SCORE_BASE), plus 10 per
+// extra action beyond the first, capped at 100.
+const SCORE_BASE: Record<string, number> = { LOW: 15, MEDIUM: 45, HIGH: 75 };
+
 // The four domain agents. The FinOps Decision Agent is not counted in the
 // Domain Agents stage status.
 const DOMAIN_AGENT_NAMES: string[] = AGENTS.filter(
@@ -702,6 +706,8 @@ export function WorkflowConsole({ workflow, policy }: Props) {
   }));
   const populated = cells.filter((entry) => entry.cell.state === "set").length;
   const stages = buildFlow(workflow, populated);
+  const decision = workflow?.final_recommendation ?? null;
+  const llmMetadata = workflow?.explanation?.llm ?? null;
   const traces = new Map(
     asArray<AgentTrace | null | undefined>(workflow?.agent_outputs)
       .filter(
@@ -750,7 +756,8 @@ export function WorkflowConsole({ workflow, policy }: Props) {
         ))}
       </ol>
 
-      <h3>Run-scoped shared workflow context</h3>
+      <details className="console-group" open>
+        <summary>Run-scoped shared workflow context</summary>
       <p className="muted small">
         The Context Builder initializes one run-scoped shared workflow context
         for each run. The orchestrator passes the required inputs and the
@@ -788,8 +795,10 @@ export function WorkflowConsole({ workflow, policy }: Props) {
           </tbody>
         </table>
       </div>
+      </details>
 
-      <h3>Agent execution order and structured outputs</h3>
+      <details className="console-group" open>
+        <summary>Agent execution order and structured outputs</summary>
       <p className="muted small">
         Agents run one after another in the order shown. The orchestrator
         passes the required inputs and the active FinOps policy to each domain
@@ -877,6 +886,118 @@ export function WorkflowConsole({ workflow, policy }: Props) {
           );
         })}
       </ol>
+      </details>
+
+      <details className="console-group" open>
+        <summary>Raw rule evaluations and score</summary>
+      {workflow && decision ? (
+        <>
+          <p className="muted small">
+            Every deterministic rule is evaluated independently; no rule
+            suppresses another. Priority is High when BUDGET_ESCALATION or
+            INVESTIGATE_SPIKE is present, Medium when TAGGING_FIX or
+            OWNER_REVIEW is present, and Low otherwise. Priority {""}
+            {decision.priority ?? "—"} · score {decision.score ?? "—"} ·{" "}
+            {asArray(decision.triggered_rules).join(", ") || "no triggered rules"}.
+          </p>
+          {workflow.variance_metrics &&
+          decision.decision_status === "RECOMMENDED" ? (
+            <p className="muted small score-hint">
+              Score {decision.score} = base{" "}
+              {SCORE_BASE[workflow.variance_metrics.severity] ?? "—"} for{" "}
+              {workflow.variance_metrics.severity} variance size + 10 per extra
+              action beyond the first, capped at 100.
+            </p>
+          ) : null}
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Rule</th>
+                  <th>Action</th>
+                  <th>Result</th>
+                  <th>Reason</th>
+                </tr>
+              </thead>
+              <tbody>
+                {asArray(decision.rule_evaluations).map((rule) => (
+                  <tr key={rule.rule_id}>
+                    <td>
+                      <code>{rule.rule_id}</code>
+                      <div className="muted small">{rule.description}</div>
+                    </td>
+                    <td>{rule.action}</td>
+                    <td>
+                      <span
+                        className={
+                          rule.triggered ? "badge tag-missing" : "badge neutral"
+                        }
+                      >
+                        {rule.triggered ? "triggered" : "not triggered"}
+                      </span>
+                    </td>
+                    <td className="muted small">{rule.reason || "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {asArray(decision.rule_evaluations).length === 0 ? (
+            <p className="muted small">No rule evaluations are recorded.</p>
+          ) : null}
+        </>
+      ) : (
+        <p className="muted small">
+          No decision output is recorded for this run, so raw rules and score
+          are not available.
+        </p>
+      )}
+      </details>
+
+      <details className="console-group" open>
+        <summary>Gemini explanation metadata</summary>
+      {llmMetadata ? (
+        <dl className="definition-list">
+          <div>
+            <dt>Provider</dt>
+            <dd>{llmMetadata.provider}</dd>
+          </div>
+          <div>
+            <dt>Model</dt>
+            <dd>{llmMetadata.model}</dd>
+          </div>
+          <div>
+            <dt>Status</dt>
+            <dd>{llmMetadata.status}</dd>
+          </div>
+          <div>
+            <dt>Fallback used</dt>
+            <dd>{String(llmMetadata.fallback_used)}</dd>
+          </div>
+          <div>
+            <dt>Validation status</dt>
+            <dd>{llmMetadata.validation_status}</dd>
+          </div>
+          <div>
+            <dt>Duration</dt>
+            <dd>
+              {typeof llmMetadata.duration_ms === "number" &&
+              Number.isFinite(llmMetadata.duration_ms)
+                ? `${llmMetadata.duration_ms.toFixed(2)} ms`
+                : "—"}
+            </dd>
+          </div>
+          <div>
+            <dt>Error category</dt>
+            <dd>{llmMetadata.error_category ?? "none"}</dd>
+          </div>
+        </dl>
+      ) : (
+        <p className="muted small">
+          No Gemini explanation metadata is recorded for this run.
+        </p>
+      )}
+      </details>
     </section>
   );
 }

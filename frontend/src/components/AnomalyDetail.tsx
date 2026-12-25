@@ -31,7 +31,7 @@ export function AnomalyDetail({ anomaly, variance, onRunReview, busy }: Props) {
             {event.cost_period_start} to {event.cost_period_end}
           </span>
           <button type="button" className="primary" onClick={onRunReview} disabled={busy}>
-            {busy ? "Running workflow..." : "Run anomaly review"}
+            {busy ? "Running cost review..." : "Run Cost Review"}
           </button>
         </div>
       </div>
@@ -55,8 +55,8 @@ export function AnomalyDetail({ anomaly, variance, onRunReview, busy }: Props) {
           value={variance ? <SeverityBadge severity={variance.severity} /> : "not calculated"}
           hint={
             variance
-              ? `bands: MEDIUM >= ${variance.thresholds.medium_variance_percent}%, HIGH >= ${variance.thresholds.high_variance_percent}%`
-              : "run the review to calculate"
+              ? `Medium from ${variance.thresholds.medium_variance_percent}% · High from ${variance.thresholds.high_variance_percent}%`
+              : "Run the review to calculate"
           }
         />
         <Field

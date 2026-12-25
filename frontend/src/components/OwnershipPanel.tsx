@@ -18,15 +18,15 @@ export function OwnershipPanel({ event, ownership, policy }: Props) {
       <h2>Ownership and tagging</h2>
       <p className="muted small">
         {ownership
-          ? "Result of the Ownership & Tagging Agent."
-          : "Recorded metadata. Run the review to verify it."}
+          ? "Ownership and tag findings for this review."
+          : "Recorded ownership and tag details. Run the review to check them."}
       </p>
 
       <div className="kpi-grid compact">
         <div className="field">
           <span className="field-label">Owner</span>
           <span className={ownerName ? "field-value" : "field-value missing"}>
-            {ownerName ?? "missing"}
+            {ownerName ?? "Not recorded"}
           </span>
         </div>
         <div className="field">

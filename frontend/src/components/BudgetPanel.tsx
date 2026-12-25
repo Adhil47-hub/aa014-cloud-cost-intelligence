@@ -19,8 +19,8 @@ export function BudgetPanel({ event, budget }: Props) {
       <h2>Budget and planned change</h2>
       <p className="muted small">
         {budget
-          ? "Result of the Budget & Change Agent."
-          : "Recorded values. Run the review to verify them."}
+          ? "Budget and change findings for this review."
+          : "Recorded budget and change details. Run the review to check them."}
       </p>
 
       <div className="progress">
