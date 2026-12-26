@@ -1045,7 +1045,7 @@ but one transient provider-unavailable response was observed.
 | Check | Result |
 |---|---|
 | Backend tests (`cd backend && ./.venv/Scripts/python.exe -m pytest -q`) | 228 passed |
-| Frontend tests (`cd frontend && npm test`) | 18 passed |
+| Frontend tests (`cd frontend && npm test`) | 27 passed |
 | Frontend production build (`cd frontend && npm run build`) | Successful (`tsc --noEmit` and `vite build`) |
 | Formatting and lint checks | No formatter or linter is configured in the repository, so no lint command exists to run |
 | Deterministic baseline comparison | Identical for all 8 cases in all 4 modes (ignoring the additive `llm` field) |
