@@ -3,11 +3,12 @@
 ## Scope and baseline
 
 - Repository: `C:\GenAI_AgenticAI\Intership\aa014-cloud-cost-intelligence`
-- Current HEAD: `3c883720b6aae84fdd6a6afaba7d99463a32a567`
+- Validation starting point: `3c883720b6aae84fdd6a6afaba7d99463a32a567`
 - Application baseline: `ed0731c18a5536b15389377516b768c621e18352`
+- Final publication commit: `ce5afd497fd2790f2ee411f581c0a335cb564924`
 - Date of execution: 26 December 2026
-- No application source file was modified. No file was staged, committed, or pushed.
-- `repomix-output.xml` was not modified or overwritten. Its pre-existing working-tree change remained the only tracked change before this report was added.
+- No application source file was modified. The README and this closure report were committed and pushed to `origin/main` successfully.
+- `repomix-output.xml` was not modified or overwritten. Its pre-existing working-tree change remained the only uncommitted tracked change before this report was added, and it remains uncommitted.
 
 ## Task 1 — Frontend validation
 
@@ -311,22 +312,21 @@ The manual screenshot evidence for G31-05 was reviewed in the project conversati
 - README validation table recorded 18 frontend tests from older validation. The current suite has 27 tests, all passing. The README count is updated to 27 in this documentation closure.
 - No automated test exists for the full G31-05 manual regression sequence.
 - The G31-05 manual screenshot evidence was reviewed in the project conversation but is not stored under `.cloud-attachments/` or within tracked files.
-- No `G31-05` reference exists in the repository, tests, README, or commit messages.
+- Before this report was added, no `G31-05` reference existed in the repository, tests, README, or commit messages.
 - Pre-existing working-tree change ` M repomix-output.xml` remains unchanged. It was not touched.
 
 ## Confirmation of no application source changes
 
 - Before validation, `git status --short` showed only ` M repomix-output.xml`.
-- After validation, the only tracked change is still ` M repomix-output.xml`.
-- This report was added as a new untracked file under `submission/`.
+- After validation, the only tracked change was still ` M repomix-output.xml`.
+- This report and the README test-count update were committed in `ce5afd497fd2790f2ee411f581c0a335cb564924` and pushed to `origin/main` successfully.
 - No file under `frontend/src/`, `backend/`, tests, policies, or Gemini integration was modified.
-- Nothing was staged, committed, or pushed.
+- The only remaining working-tree change after publication is the pre-existing ` M repomix-output.xml`.
 
 ## Remaining Phase 3.1 closure requirements
 
 1. Reviewer review of this report and the manual G31-05 screenshot evidence.
 2. Decide whether the G31-05 manual screenshot evidence is sufficient, or require a dedicated automated regression test.
 3. If formal traceability is required, add or attach the actual G31-05 screenshots showing Resource B with no stale variance and reopened Resource A with its original workflow ID and findings.
-4. Reviewer confirmation of the README frontend test count update to 27.
-5. Reviewer decision on the pre-existing modified `repomix-output.xml`.
-6. Formal acceptance remains with the reviewer.
+4. Reviewer decision on the pre-existing modified `repomix-output.xml`.
+5. Formal acceptance remains with the reviewer.
