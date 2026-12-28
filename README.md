@@ -1,702 +1,100 @@
 # AA014 - Cloud Cost Anomaly Review Intelligence
 
-Deterministic Agentic AI MVP for Cloud FinOps (RealRails Batch 2).
-Phase 1 is complete. The project went through four phases: Phase 1.1
-(deterministic MVP), Phase 1.2 (workflow console), Phase 1.3 (Docker packaging
-and local validation) and Phase 1.4 (cloud deployment on Render and Vercel).
-Phase 1.4 passed with documented limitations.
-
-Phase 2.1 is complete: the sequential workflow orchestration now runs as a
-LangGraph `StateGraph`. Phase 2.2 is complete: after the FinOps Decision Agent
-the graph selects one deterministic route from the decision action set. One
-action uses its single route; two or more actions use the shared
-`multi_finding_path`. Each route node prepares a structured `route_context`
-follow-up from existing deterministic outputs, and every route converges on
-the shared explanation and audit node. The agents, deterministic rules, API
-contracts and frontend stay unchanged.
-
-Phase 2.3 adds one controlled, bounded LLM explanation enhancement through
-Google Gemini with the `google-genai` Python SDK and the model
-`gemini-3.5-flash-lite`. The
-LLM only rewrites deterministic findings in clear language. It cannot change
-rules, actions, priority, score, routing, evidence or recommendations. Its
-output passes strict validation, and any failure keeps the existing
-deterministic explanation.
-
-A cost snapshot enters the system, five domain agents produce structured
-findings, a deterministic decision engine evaluates every business rule, and
-the workflow returns all applicable recommendations with grounded evidence and
-an audit record.
-
-```text
-Business input (cost snapshot)
-  -> Context node (run-scoped shared workflow context)
-  -> Cost Intake Agent (validation + normalisation)
-  -> Variance Agent (absolute / percentage variance, severity band)
-  -> Ownership & Tagging Agent (owner + required cost-allocation tags)
-  -> Budget & Change Agent (budget breach + planned-change context)
-  -> FinOps Decision Agent (deterministic rules, all actions kept)
-  -> Deterministic route (Phase 2.2: input rejected, incomplete, tagging,
-     escalation, investigation, multi-finding or normal review)
-  -> Controlled LLM explanation enhancement (Phase 2.3: bounded evidence,
-     strict output validation, explicit deterministic fallback)
-  -> Explanation + Audit node (shared by every route)
-  -> React UI
-```
-
-In Phases 2.1, 2.2 and 2.3 these steps are LangGraph nodes in one compiled
-graph. See "LangGraph orchestration (Phase 2.1)", "Conditional routing
-(Phase 2.2)" and "Controlled LLM explanation enhancement (Phase 2.3)".
-
-## Stack
-
-- Backend: Python 3.11+, FastAPI, Pydantic v2, pytest, LangGraph (`langgraph>=1.0,<2.0`), httpx
-- Frontend: React 18, Vite 5, TypeScript
-- Storage: in-memory workflow and audit stores (MVP only)
-- Orchestration: LangGraph `StateGraph` with deterministic conditional routing and one shared fallback-safe LLM explanation node
-- Controlled LLM explanation enhancement only: Google Gemini (`google-genai` SDK), optional, disabled by default
-- No RAG, no vector store, no MCP, no persistent memory, no fine-tuning, no cloud billing integration
-
-## Setup
-
-### Backend
-
-```bash
-cd backend
-python -m venv .venv
-# Windows (Git Bash)
-./.venv/Scripts/python.exe -m pip install -r requirements.txt
-# macOS / Linux
-# source .venv/bin/activate && pip install -r requirements.txt
-```
-
-Run the API:
-
-```bash
-cd backend
-./.venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
-```
-
-- API: http://127.0.0.1:8000
-- Swagger: http://127.0.0.1:8000/docs
-- Health: http://127.0.0.1:8000/health
-
-Run the tests (224 tests, including mocked LLM tests; no real API key or
-internet access is needed):
-
-```bash
-cd backend
-./.venv/Scripts/python.exe -m pytest
-```
-
-Controlled LLM configuration (optional; disabled by default). The backend
-reads these variables from the process environment. It does not read `.env`
-files itself, so export them in your shell, or set them on the hosting
-service:
-
-```bash
-# Git Bash
-export LLM_ENABLED=true
-export LLM_PROVIDER=gemini
-export LLM_MODEL=gemini-3.5-flash-lite
-export LLM_API_KEY="your-gemini-api-key"
-export LLM_TIMEOUT=30
-```
-
-`.env.example` shows placeholders only. `.gitignore` excludes `.env` and
-other `.env.*` files. The API key stays in the backend and is never sent to
-the frontend, stored in audit records or written to logs. If no key is set, or
-the provider fails, the workflow still returns the deterministic explanation.
-
-### Frontend
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-- UI: http://127.0.0.1:5173
-- The dev server proxies `/api` and `/health` to `http://127.0.0.1:8000`.
-
-Production build check: `npm run build`.
-
-Run the frontend tests:
-
-```bash
-cd frontend
-npm test
-```
-
-The tests use the built-in Node test runner with the existing `esbuild` and
-`react-dom` packages. No extra test dependency is added.
-
-## Docker (Phase 1.3)
-
-Run the same application with Docker Compose. The backend and frontend run as
-separate services on a private Compose network.
-
-### Prerequisites
-
-- Docker Desktop (Windows/macOS) or Docker Engine with the Compose plugin (Linux).
-- Ports `8000` and `5173` free on `127.0.0.1`.
-- Internet access on the first build to pull base images and packages.
-
-### Files
-
-| File | Purpose |
-|---|---|
-| `backend/Dockerfile` | Python 3.12 slim image, installs `requirements.txt`, starts `uvicorn app.main:app` on `0.0.0.0:8000` |
-| `backend/.dockerignore` | Excludes `.venv`, caches, tests, `.env` files, logs |
-| `frontend/Dockerfile` | Multi-stage build: Node 22 builds the React app, nginx serves the static bundle |
-| `frontend/nginx.conf` | Serves the app and proxies `/api` and `/health` to the `backend` service |
-| `frontend/.dockerignore` | Excludes `node_modules`, `dist`, tests, `.env` files, logs |
-| `docker-compose.yml` | Defines the `backend` and `frontend` services, ports, environment and restart policy |
-
-### Build and run
-
-```bash
-docker compose build
-docker compose up -d
-```
-
-Or build and start in one step:
-
-```bash
-docker compose up -d --build
-```
-
-Check status and logs:
-
-```bash
-docker compose ps
-docker compose logs -f
-```
-
-### URLs
-
-| Service | URL |
-|---|---|
-| Frontend | http://127.0.0.1:5173 |
-| Backend | http://127.0.0.1:8000 |
-| Backend docs | http://127.0.0.1:8000/docs |
-| Backend health | http://127.0.0.1:8000/health |
-| Health through the frontend proxy | http://127.0.0.1:5173/health |
-
-Health response:
-
-```json
-{"status":"healthy","service":"aa014","version":"1.2.0"}
-```
-
-### How the services communicate
-
-JavaScript in the browser cannot resolve Docker service names. The frontend
-image therefore serves the React production build with nginx and uses nginx as
-a reverse proxy:
-
-- Browser → `http://127.0.0.1:5173/api/...` → nginx → `http://backend:8000/api/...`
-- Browser → `http://127.0.0.1:5173/health` → nginx → `http://backend:8000/health`
-
-The Docker frontend build leaves `VITE_API_BASE_URL` empty, so the frontend
-keeps its existing relative `/api` base URL and needs no build-time API URL.
-Browser requests to the API are same-origin, so no CORS entry is needed for
-the Docker frontend. The backend CORS list keeps the local development origins
-for non-Docker `npm run dev` use. The containers keep the existing API
-contracts.
-
-Docker Compose creates a default bridge network for the project. Inside this
-network the frontend reaches the backend by its service name (`backend`, port
-`8000`). The containers do not publish ports to other hosts: Compose maps
-`8000` and `5173` to `127.0.0.1` only. The frontend service waits for the
-backend health check (`depends_on: condition: service_healthy`), and both
-services use `restart: unless-stopped`.
-
-Each image defines a Docker health check:
-
-- Backend: `GET http://127.0.0.1:8000/health` every 10 seconds.
-- Frontend: `GET http://127.0.0.1/` on port 80 every 10 seconds.
-
-### Stop
-
-```bash
-docker compose down
-```
-
-This stops and removes the containers and the Compose network. No volumes are
-used.
-
-### Environment configuration
-
-`docker-compose.yml` passes the existing deterministic policy variables to the
-backend with these defaults:
-
-| Variable | Default |
-|---|---|
-| `AA014_MEDIUM_VARIANCE_PERCENT` | `20` |
-| `AA014_HIGH_VARIANCE_PERCENT` | `50` |
-| `AA014_MAX_PERIOD_DAYS` | `31` |
-| `AA014_REQUIRED_TAGS` | `environment,team,cost_center` |
-
-Override them in the shell before `docker compose up -d`, or put them in a
-local `.env` file next to `docker-compose.yml` (ignored by Git):
-
-```bash
-# Git Bash
-AA014_HIGH_VARIANCE_PERCENT=60 docker compose up -d
-```
-
-```powershell
-# PowerShell
-$env:AA014_HIGH_VARIANCE_PERCENT = "60"; docker compose up -d
-```
-
-The active policy is visible at `GET /api/policy`.
-
-### In-memory storage in Docker
-
-Workflow contexts and audit records stay in the memory of the backend
-container process. They are not written to disk. They are lost when the
-backend process restarts, for example after `docker compose restart backend`,
-`docker compose down` or a container crash. There is no persistent storage.
-
-### Troubleshooting
-
-| Problem | Check |
-|---|---|
-| `docker` command not found (Windows) | Start Docker Desktop. If the CLI is still not on PATH, add `<DockerDesktop>\resources\bin` to PATH or open a new terminal. |
-| Docker daemon not running | Start Docker Desktop and wait until it is ready (`docker info`). |
-| Port already in use | Stop the local process on `8000` or `5173`, or change the host port in `docker-compose.yml` (left side of `ports`). |
-| Frontend cannot reach backend | Run `docker compose ps`; both services must be `healthy`. Check `docker compose logs backend` and `curl http://127.0.0.1:8000/health`. |
-| CORS error | Add the browser origin to `AA014_CORS_ORIGINS` on the backend. In Docker use the frontend URL `http://127.0.0.1:5173` and call the API through nginx, not directly on port `8000` from another origin. |
-| Incorrect API URL | By default the frontend calls the relative path `/api`. Set `VITE_API_BASE_URL` to the backend origin (for example on Vercel), or set `AA014_API_TARGET` to change the Vite dev proxy target. |
-| Container exits immediately | Read `docker compose logs <service>` for the error. |
-| Health check fails | Check `/health` on port `8000` and the frontend root on port `5173`; increase the start period only if the host is slow. |
-| Code or dependency changes not visible | Rebuild: `docker compose up -d --build`. |
-
-## Phase 1.3 validation
-
-Validation was done on this Docker Compose stack. The table separates automated
-tests, Docker checks and browser-based validation.
-
-| Check | Type | Result |
+AA014 is a deterministic FinOps review product for cloud cost snapshots.
+Five specialized agents validate a cost snapshot, measure variance, check
+ownership and tags, check budget and planned changes, and apply a fixed rule
+set. A deterministic decision engine returns every applicable recommendation
+with grounded evidence and an audit record. An optional, controlled Google
+Gemini layer rewrites the deterministic findings in clearer language. It
+cannot change decisions, rules, scores, priorities, routes or evidence.
+
+## 1. Project overview and business problem
+
+Cloud cost changes have different causes: expected growth, missing owners or
+tags, a budget breach, or an unexplained spike. Manual review can treat the
+same cost snapshot differently from one analyst to the next, or can stop at
+the first finding and miss others.
+
+AA014 applies the same configured rules to every cost snapshot. It returns
+all applicable recommendations, their evidence, and an audit trail, so the
+review is repeatable and easy to explain.
+
+## 2. Intended users and product features
+
+Intended users:
+
+- FinOps analysts who review cloud cost changes.
+- Cloud operations leads who need a clear next step for an anomaly.
+- Application owners who must confirm or investigate a cost change.
+
+Product features:
+
+- Seeded anomalies and six reproducible sample scenarios.
+- Custom cost snapshot submission.
+- Deterministic review of variance, ownership, tags, budget and planned
+  changes.
+- All applicable recommendations kept together, never reduced to one finding.
+- Plain-language recommendation, next steps, evidence, limitations and
+  guardrails.
+- Business-first UI with five views: Overview, New Cost Review, Review
+  Results, Recent Reviews, and Advanced Explainability & Audit.
+- Workflow console with the execution flow, run-scoped context and five-agent
+  trace.
+- In-memory review history and audit trail with route and LLM metadata.
+- Optional Gemini explanation enhancement with strict validation and
+  deterministic fallback.
+
+## 3. Five specialized agents
+
+| Agent | File | Responsibility | Output |
+|---|---|---|---|
+| Cost Intake Agent | `backend/app/agents/cost_intake_agent.py` | Validate identifiers, cost period, numbers and baseline; normalise text fields | `ValidationOutput`, `validated_event` |
+| Variance Agent | `backend/app/agents/variance_agent.py` | Absolute and percentage variance, direction, severity band from policy | `VarianceOutput` |
+| Ownership & Tagging Agent | `backend/app/agents/ownership_tagging_agent.py` | Owner and required tag checks | `OwnershipOutput` |
+| Budget & Change Agent | `backend/app/agents/budget_change_agent.py` | Budget breach, utilisation, planned-change context | `BudgetChangeOutput`, `change_context` |
+| FinOps Decision Agent | `backend/app/agents/finops_decision_agent.py` | Evaluate every rule independently, keep every action | `DecisionOutput` |
+
+## 4. Deterministic decision engine
+
+The FinOps Decision Agent evaluates every rule. No rule suppresses another.
+All triggered rules and actions stay in the output. Actions are reported in a
+fixed order (`TAGGING_FIX`, `BUDGET_ESCALATION`, `INVESTIGATE_SPIKE`,
+`OWNER_REVIEW`, `NO_ACTION`) so identical input and policy give identical
+output. This order is for reporting only; it is not a priority hierarchy.
+
+| Rule | Condition | Action |
 |---|---|---|
-| Backend tests (`cd backend && ./.venv/Scripts/python.exe -m pytest`) | Automated tests | 96 passed |
-| Frontend tests (`cd frontend && npm test`) | Automated tests | 7 passed |
-| Frontend production build (`cd frontend && npm run build`) | Build | Successful |
-| `docker compose build` | Image build | Backend and frontend images built |
-| `docker compose ps` | Container status | Both containers running and healthy |
-| `GET http://127.0.0.1:8000/health` | Docker health endpoint | HTTP 200, body `{"status":"healthy","service":"aa014","version":"1.2.0"}` |
-| `GET http://127.0.0.1:5173/health` | Health endpoint through the nginx proxy | HTTP 200, same body |
-| Scenarios A, B, C, D (`POST /api/scenarios/{scenario_id}/run` through `http://127.0.0.1:5173`) | Scenario validation | Results match the expected recommendations in "Sample scenarios" |
-| Scenarios B and D in the browser | Browser-based workflow validation | Recommendation, explanation, evidence, agent trace and audit reference shown; API requests returned 200 or 201 |
-| `docker compose restart` | Restart validation | Both containers healthy again; `GET /api/policy` and `GET /health` through the proxy returned 200 |
-
-The scenario validation confirmed these details for each of the four scenarios:
-
-- The expected actions, priority band and score.
-- The expected rule evaluations from `R01` to `R06`.
-- Five completed agent traces in the defined execution order.
-- Nine evidence items.
-- An audit reference and a matching audit record.
-
-The browser validation used Chromium. The page showed "API connected", and the
-browser console and network log showed no errors.
-
-The backend test count was 96 at Phase 1.3. It was 102 after the six CORS
-origin tests were added in Phase 1.4. It was 150 after the ten Phase 2.1
-LangGraph orchestration tests and the 38 Phase 2.2 routing tests were added.
-It is 224 after the Phase 2.3 controlled LLM tests and the corrective review
-tests were added.
-
-Not covered by this validation: custom cost event form submission through the
-browser, other browsers, concurrent requests, and overriding the policy
-environment variables. The `POST /api/workflows` endpoint is covered by the
-backend test suite.
-
-## Cloud deployment (Phase 1.4): Render + Vercel
-
-Phase 1.4 deployed the same AA014 application to two managed services:
-
-- Render runs the FastAPI backend on the Free plan.
-- Vercel serves the React/Vite frontend as a static site.
-
-No business logic, agent order, deterministic rules, scores, priorities,
-explanations, evidence or audit records change. The frontend calls the same
-`/api` paths.
-
-### How the frontend communicates with the backend
-
-- The browser loads the frontend from Vercel over HTTPS.
-- When `VITE_API_BASE_URL` is set at frontend build time, every API request
-  goes to `<VITE_API_BASE_URL>/api/...` on the public Render backend. The value
-  is the backend origin only (no `/api` suffix). Trailing slashes are removed.
-- When `VITE_API_BASE_URL` is empty, every API request uses the relative path
-  `/api/...`. This is the default for local `npm run dev` (Vite proxy) and for
-  Docker (nginx proxy).
-- Calls from the Vercel frontend to the Render backend are cross-origin. Add
-  the Vercel frontend origin to `AA014_CORS_ORIGINS` on Render. The local
-  development origins stay allowed, and wildcard (`*`) entries are ignored.
-- The backend health-check URL is `GET /health` on the Render service.
-
-### Production deployment
-
-| Item | Value |
-|---|---|
-| Frontend (Vercel) | https://aa014-cloud-cost-intelligence.vercel.app/ |
-| Backend (Render) | https://aa014-cloud-cost-intelligence-api.onrender.com/ |
-| Health check (Render) | https://aa014-cloud-cost-intelligence-api.onrender.com/health |
-| Reviewed deployment commit | `13f5a2caddf091c4ce6b8cfff4e0612118e0fe9a` |
-
-The reviewed deployment commit is `13f5a2caddf091c4ce6b8cfff4e0612118e0fe9a`
-("Use Render free compute plan"). It adds `plan: free` to `render.yaml` on top
-of the Phase 1.4 deployment preparation commit `7151295`.
-
-The settings and steps below document the deployed configuration. You can use
-them to recreate or redeploy the services.
-
-### Render backend
-
-The repository contains `render.yaml` with the Render settings. You can also
-enter the same values in the Render Dashboard.
-
-| Setting | Value |
-|---|---|
-| Service type | Web service |
-| Plan | Free (`plan: free` in `render.yaml`) |
-| Runtime | Python |
-| Root directory | `backend` |
-| Build command | `pip install -r requirements.txt` |
-| Start command | `uvicorn app.main:app --host 0.0.0.0 --port $PORT` |
-| Health check path | `/health` |
-
-Render sets `PORT` for the web service. The backend binds to `0.0.0.0` and
-reads `PORT` (default `8000` when it is not set).
-
-Environment variables on Render:
-
-| Variable | Required | Purpose |
-|---|---|---|
-| `AA014_CORS_ORIGINS` | Yes for the Vercel frontend | Comma-separated browser origins allowed to call the API. The production value is `https://aa014-cloud-cost-intelligence.vercel.app`. Separate multiple origins with commas. |
-| `AA014_MEDIUM_VARIANCE_PERCENT` | No (default `20`) | Lower bound of the MEDIUM variance band. |
-| `AA014_HIGH_VARIANCE_PERCENT` | No (default `50`) | Lower bound of the HIGH variance band. |
-| `AA014_MAX_PERIOD_DAYS` | No (default `31`) | Longest accepted cost period. |
-| `AA014_REQUIRED_TAGS` | No (default `environment,team,cost_center`) | Comma-separated required cost-allocation tags. |
-| `LLM_ENABLED` | No (default `false`) | Set to `true` to enable the controlled LLM explanation enhancement. When it is not `true`, the deterministic explanation is used and no provider call is made. |
-| `LLM_PROVIDER` | No (default `gemini`) | Only `gemini` is supported. |
-| `LLM_MODEL` | No (default `gemini-3.5-flash-lite`) | Exact Gemini model ID. |
-| `LLM_API_KEY` | Only when `LLM_ENABLED=true` | Secret Gemini API key. Set it only on the Render backend, never in Vercel or any frontend variable. |
-| `LLM_TIMEOUT` | No (default `30`) | Request timeout in seconds. Invalid or out-of-range values (must be above `0` and at most `120`) use the default. |
-
-`PORT` is provided by Render. Do not set `AA014_CORS_ORIGINS` to `*`; the
-backend ignores wildcard entries and never allows every origin.
-
-Deployment steps:
-
-1. In Render, create a Blueprint from the repository (it reads `render.yaml`),
-   or create a web service and enter the settings in the table above.
-2. When Render prompts for `AA014_CORS_ORIGINS`, you can enter the Vercel
-   origin after the frontend is created. Save the value and let the service
-   restart.
-3. Check the health endpoint on the Render service:
-
-```text
-https://aa014-cloud-cost-intelligence-api.onrender.com/health
-```
-
-The response is the existing health payload:
-
-```json
-{"status":"healthy","service":"aa014","version":"1.2.0"}
-```
-
-### Vercel frontend
-
-Import the repository into Vercel and use these project settings:
-
-| Setting | Value |
-|---|---|
-| Root directory | `frontend` |
-| Framework preset | Vite |
-| Build command | `npm run build` |
-| Output directory | `dist` |
-
-The Vercel project needs one environment variable:
-
-| Variable | Value | Purpose |
-|---|---|---|
-| `VITE_API_BASE_URL` | `https://aa014-cloud-cost-intelligence-api.onrender.com` | Public Render backend origin used by all API requests. Do not add `/api`; trailing slashes are removed. |
-
-Vite reads `VITE_API_BASE_URL` at build time. Do not add any `LLM_*`
-variable to Vercel: the frontend only receives the safe LLM metadata in the
-workflow and audit responses. If `LLM_ENABLED` is not `true` on Render, or
-the key is missing or the provider fails, the deployed API keeps its existing
-deterministic behavior and explanation. No deployment was made in Phase 2.3. Set it before the first deploy,
-and redeploy after changing it. No `vercel.json` is needed; the Vite preset and
-project settings are sufficient. The application is a single page with no
-client-side routes, so no rewrite rules are needed.
-
-Suggested order:
-
-1. Deploy the Render backend and copy its service URL.
-2. Deploy the Vercel frontend with `VITE_API_BASE_URL` set to that Render
-   origin.
-3. Copy the Vercel production origin and set `AA014_CORS_ORIGINS` on Render.
-   Add other origins (for example Vercel preview origins) with commas.
-4. Open the Vercel URL and confirm that the status shows "API connected".
-
-### Phase 1.4 deployment validation
-
-The Phase 1.4 deployment review was accepted. The review reported these
-results:
-
-| Area | Result |
-|---|---|
-| Frontend deployment | Deployed on Vercel |
-| Backend deployment | Deployed on Render (Free plan) |
-| Health check | Passed: `/health` returned HTTP 200 |
-| Frontend/backend connectivity | Passed: the Vercel frontend reached the Render API |
-| Five-agent workflow execution | Passed in production |
-| Recommendation generation | Passed in production |
-| Explanation and evidence | Passed in production |
-| Audit capability | Passed in production |
-
-Production workflow testing was completed successfully. The review did not
-record exact scenario counts, evidence counts or error counts.
-
-During the Phase 1 final documentation closure, these URLs were checked again:
-`GET https://aa014-cloud-cost-intelligence-api.onrender.com/health` returned
-HTTP 200 with `{"status":"healthy","service":"aa014","version":"1.2.0"}`,
-and the Vercel frontend root returned HTTP 200. The production workflow tests
-were not repeated during the documentation closure.
-
-### In-memory storage in the cloud
-
-Workflow contexts and audit records stay in the memory of the Render backend
-instance. They are not written to a database or disk. They are lost when the
-instance restarts, redeploys or spins down, and they are not shared between
-instances. The Vercel frontend is static and has no data storage.
-
-The local development setup and the Docker Compose setup above stay unchanged.
-
-## Phase 1 final validation results
-
-This table separates automated local tests, Docker validation, cloud
-deployment validation and manual production workflow testing.
-
-| Check | Category | Result |
-|---|---|---|
-| Backend tests before CORS tests (`cd backend && ./.venv/Scripts/python.exe -m pytest`) | Automated local tests | 96 passed (Phase 1.3) |
-| Backend tests after CORS tests (`cd backend && ./.venv/Scripts/python.exe -m pytest`) | Automated local tests | 102 passed (re-run during documentation closure) |
-| Frontend tests (`cd frontend && npm test`) | Automated local tests | 7 passed (re-run during documentation closure) |
-| Frontend production build (`cd frontend && npm run build`) | Build | Successful (re-run during documentation closure) |
-| `docker compose config --quiet` | Docker configuration check | Passed (Phase 1.4) |
-| Docker Compose runtime regression | Docker runtime validation | Not executed in Phase 1.4: the Docker daemon was unavailable |
-| Docker Compose runtime validation of the local stack | Docker runtime validation | Passed in Phase 1.3 (see "Phase 1.3 validation") |
-| Render backend and Vercel frontend deployment | Cloud deployment validation | Deployed; see "Production deployment" |
-| Production workflow testing | Manual production workflow testing | Completed successfully in the Phase 1.4 review: connectivity, five-agent workflow, recommendation, explanation and evidence, audit |
-
-Scenario outcomes with reliable evidence:
-
-- Local Docker validation in Phase 1.3 confirmed scenarios A, B, C and D
-  through the frontend proxy, and scenarios B and D in the browser.
-- The Phase 1.4 review confirmed production workflow testing, but the
-  repository holds no per-scenario production counts or logs.
-
-## LangGraph orchestration (Phase 2.1)
-
-Phase 2.1 replaces only the sequencing mechanism. `run_workflow()` and
-`run_scenario()` invoke one compiled LangGraph `StateGraph` through the same
-adapters. The existing agents and services are reused, and their business
-logic is unchanged.
-
-### Component mapping
-
-| Existing component | LangGraph representation |
-|---|---|
-| `build_context()` | `context` node: initialises the run-scoped shared workflow context |
-| `WorkflowContext` fields | `WorkflowState` graph state |
-| Cost Intake Agent (`run_cost_intake`) | `cost_intake` node |
-| Variance Agent (`run_variance_analysis`) | `variance` node |
-| Ownership & Tagging Agent (`run_ownership_check`) | `ownership_tagging` node |
-| Budget & Change Agent (`run_budget_change_check`, `build_change_context`) | `budget_change` node |
-| FinOps Decision Agent (`run_finops_decision`) | `finops_decision` node |
-| Controlled LLM adapter (`enhance_explanation`) | `llm_explanation` node: bounded evidence, output validation and deterministic fallback |
-| `build_explanation()`, `record_audit()`, workflow store save | `explanation_audit` node: stores and audits the explanation built by `llm_explanation` |
-| `run_workflow()` | Invocation of the compiled graph |
-
-### Graph
-
-Phase 2.1 used this fixed linear path:
-
-```text
-START
-  -> context
-  -> cost_intake
-  -> variance
-  -> ownership_tagging
-  -> budget_change
-  -> finops_decision
-  -> explanation_audit
-  -> END
-```
-
-Phase 2.2 adds one conditional edge after `finops_decision`. Phase 2.3 adds
-one shared `llm_explanation` node between every route node and
-`explanation_audit`. The current graph is shown under "Updated graph" in
-"Conditional routing (Phase 2.2)" and in "Controlled LLM explanation
-enhancement (Phase 2.3)". The graph uses explicit `add_node()` calls, fixed
-`add_edge()` calls and one `add_conditional_edges()` call. There is no RAG,
-vector database, MCP or persistence.
-
-### Graph state
-
-The typed `WorkflowState` in `backend/app/services/workflow_graph.py` holds
-the run-scoped shared workflow context fields: `workflow_id`, `scenario_id`,
-`cost_event`, `validated_event`, `validation_result`, `variance_metrics`,
-`ownership_status`, `budget_flags`, `change_context`, `agent_outputs`,
-`final_recommendation`, `explanation`, `audit_reference`, `errors`, `status`,
-`submitted_at` and `completed_at`. It adds internal `graph_trace`,
-`route_selection` and `route_context` fields for graph bookkeeping and
-route-specific follow-ups. The validated LLM text and metadata are stored in
-the additive `explanation.llm` field, not in a separate state field. The state
-is not persistent memory.
-
-`agent_outputs`, `errors` and `graph_trace` use additive reducers, so a node
-update appends to earlier entries and never discards an earlier trace or
-error. Each node returns explicit state updates and reuses the existing domain
-logic.
-
-### Node guards and failure behavior
-
-- Invalid input: the `cost_intake` node sets `status = INVALID_INPUT`. The
-  `variance`, `ownership_tagging` and `budget_change` nodes return a `SKIPPED`
-  trace entry and no output. The `finops_decision` node still runs and returns
-  the existing `INVALID_INPUT` result. The `explanation_audit` node still runs.
-- Domain-agent failure: the failed node records the agent error and a `FAILED`
-  trace entry. Later domain nodes and the `finops_decision` node still run.
-  The decision returns the existing `INCOMPLETE` result, and explanation,
-  audit and workflow storage complete with the existing fallback status.
-- Decision-agent failure: the `finops_decision` node records the agent error
-  and a `FAILED` trace entry, keeps no final recommendation, and sets
-  `status = FAILED`. The `workflow_incomplete` route still runs, and
-  explanation, audit and workflow storage still complete. The audit record
-  has `status = FAILED` and `fallback_status = AGENT_FAILURE`.
-- LLM execution scope: the `llm_explanation` node always builds the
-  deterministic explanation first. It skips the provider call with status
-  `SKIPPED` for rejected input and incomplete or failed workflows. A disabled
-  LLM, missing key, timeout, provider error, rate limit, empty response,
-  malformed JSON or invalid structure becomes explicit fallback metadata in
-  `explanation.llm`; the deterministic explanation is kept and the workflow
-  still completes with the same status. No LLM failure fails the workflow.
-- Node guards are unchanged by Phase 2.2 and 2.3; a route node prepares its
-  structured `route_context` follow-up from existing outputs, records the
-  selected route and appends the route trace. The shared `llm_explanation`
-  node then appends its own trace entry before `explanation_audit` runs.
-
-### Traceability
-
-Each node appends one `graph_trace` entry to graph state with a stable node
-identifier (`context`, `cost_intake`, `variance`, `ownership_tagging`,
-`budget_change`, `finops_decision`, the selected route node,
-`llm_explanation` and `explanation_audit`), entry timestamp, completion
-timestamp, status (`COMPLETED`, `SKIPPED` or `FAILED`), short summary and
-duration in milliseconds. Each node also logs `node_enter` and `node_exit`
-lines through the `app.services.workflow_graph` logger. Route nodes also log
-`route_context_prepared` with the route and follow-up actions. The
-`llm_explanation` trace summary and logs report the actual LLM status,
-provider, model, fallback flag, validation status, error category and
-duration. They never contain the API key, request headers, prompt or raw
-provider response.
-
-The `graph_trace`, `route_selection` and `route_context` are internal graph
-bookkeeping and route follow-up data. They are not added to `WorkflowContext`,
-`AgentTrace` or API responses, so the Workflow Console keeps the same
-five-agent execution sequence and internal nodes are not shown as business
-agents. The selected route is also stored in the additive optional `route`
-field of the in-memory audit record. Phase 2.3 adds the LLM node status to the
-Workflow Console execution flow, the additive `explanation.llm` field in the
-workflow response, and the additive `audit.llm` metadata field in audit
-records.
-
-### Compatibility
-
-- `POST /api/workflows` and `POST /api/scenarios/{scenario_id}/run` call the
-  compiled graph through `run_workflow()` and `run_scenario()`.
-- All API paths, response models, HTTP status codes, stores, rules, scores,
-  priorities, evidence and deterministic explanations are unchanged.
-- Audit records keep every existing field and value. They add one optional
-  nested `route` field (`condition`, `route`, `destination`, `reason`).
-  Existing callers of `build_audit_record()` and `record_audit()` keep the same
-  behavior; the field defaults to `None` when no route is supplied.
-- Phase 2.3 adds the optional `explanation.llm` field to the workflow
-  explanation and the optional `llm` metadata field to audit records. The
-  deterministic explanation fields and every business field keep their
-  previous values. The frontend now shows the LLM enhancement source and
-  status, and still shows the five-agent sequence.
-
-## Conditional routing (Phase 2.2)
-
-Phase 2.2 adds meaningful deterministic conditional routing. The Product Bible
-section 20 names the future routing opportunity (TAG_GAP, BUDGET_BREACH,
-LARGE_UNEXPLAINED, EXPLAINED), and existing outcomes add invalid input and an
-incomplete workflow. The graph routes only after the FinOps Decision Agent has
-evaluated every rule, so routing consumes the existing deterministic result.
-It never replaces a rule, never suppresses a finding and never skips required
-business evaluation. All routes converge on the shared `explanation_audit`
-node.
-
-### Route table
-
-| Route name | Product Bible condition | State fields inspected | Deterministic test | Destination node | Expected outcome |
-|---|---|---|---|---|---|
-| `input_rejected` | Invalid input (validation failure; R00_INPUT_VALIDATION_FAILED) | `final_recommendation.decision_status`, `validation_result.errors` | `decision_status == "INVALID_INPUT"` | `route_input_rejected` | Input rejected; decision stays `INVALID_INPUT`; explanation and audit still run |
-| `workflow_incomplete` | Incomplete workflow or agent failure (R90_WORKFLOW_INCOMPLETE) | `final_recommendation` (`None` or status), `validated_event`, `variance_metrics`, `ownership_status`, `budget_flags` | decision is `None` or `decision_status == "INCOMPLETE"` | `route_workflow_incomplete` | No recommendation from incomplete output; explanation and audit still run |
-| `tagging_path` | TAG_GAP (section 20; missing owner/tag gives TAGGING_FIX, section 12) | `final_recommendation.actions` | `decision_status == "RECOMMENDED"` and the action set is exactly `{TAGGING_FIX}` | `route_tagging` | One tagging follow-up; all triggered actions stay in the decision |
-| `escalation_path` | BUDGET_BREACH (section 20; budget threshold breach gives BUDGET_ESCALATION) | `final_recommendation.actions` | `decision_status == "RECOMMENDED"` and the action set is exactly `{BUDGET_ESCALATION}` | `route_escalation` | One escalation follow-up; all triggered actions stay in the decision |
-| `investigation_path` | LARGE_UNEXPLAINED (section 20; large unexplained variance gives INVESTIGATE_SPIKE) | `final_recommendation.actions` | `decision_status == "RECOMMENDED"` and the action set is exactly `{INVESTIGATE_SPIKE}` | `route_investigation` | One investigation follow-up; all triggered actions stay in the decision |
-| `multi_finding_path` | Two or more simultaneous findings; preserves every triggered action | `final_recommendation.actions` | `decision_status == "RECOMMENDED"` and the action set has two or more distinct actions | `route_multi_finding` | One structured follow-up for every action; no priority order is applied |
-| `normal_review_path` | EXPLAINED to normal review (section 20), plus moderate OWNER_REVIEW and NO_ACTION | `final_recommendation.actions`, `budget_flags.planned_change` | `decision_status == "RECOMMENDED"` and the action set is `{OWNER_REVIEW}` or `{NO_ACTION}` | `route_normal_review` | One normal-review follow-up; owner review or no action |
-
-### No invented priority
-
-Product Bible section 13 says: "Apply metadata and budget hard rules first,
-then classify anomaly severity using configured variance bands." It does not
-order tagging against budget breach, and it does not define a routing priority
-for simultaneous findings. `ACTION_ORDER` is a reporting order only. Routing
-uses the action set, not a priority order: one action selects its single path,
-and two or more actions select `multi_finding_path`. That handler prepares a
-follow-up for every action in `decision.actions`, including combinations such
-as `TAGGING_FIX` plus `OWNER_REVIEW`. No rule, action or recommendation is
-discarded.
-
-For scenario D the selected route is `multi_finding_path`. The decision still
-returns `[TAGGING_FIX, BUDGET_ESCALATION, INVESTIGATE_SPIKE]` with rules R01 to
-R04, priority `HIGH` and score `95`. The route context has three follow-ups.
-
-### Distinct route handlers and route context
-
-Each route node has its own handler. The handler reads `route_selection` from
-`evaluate_route()` and builds a `route_context` (`route`, `condition`,
-`follow_ups`). Each follow-up has `action`, `condition`, triggered `rules` and
-structured `facts` copied from existing agent outputs only. The handler does
-not re-evaluate thresholds, add rules, change scores, or change decision,
-explanation or audit values.
-
-- `route_input_rejected`: validation errors and error count from
-  `validation_result`, plus the decision rules.
-- `route_workflow_incomplete`: missing outputs, agent errors and decision
-  availability.
-- `route_tagging`: owner/tag gaps and missing tags from `ownership_status`.
-- `route_escalation`: threshold, current cost, excess and utilisation from
-  `budget_flags`.
-- `route_investigation`: baseline, current, variance and severity from
-  `variance_metrics`.
-- `route_normal_review`: planned-change and variance facts for `OWNER_REVIEW`,
-  or the decision status for `NO_ACTION`.
-- `route_multi_finding`: one follow-up for every action in `decision.actions`.
-
-### Updated graph
+| `R00_INPUT_VALIDATION_FAILED` | Validation failed | none (no actionable recommendation) |
+| `R01_OWNER_MISSING` | No owner recorded | `TAGGING_FIX` |
+| `R02_REQUIRED_TAGS_MISSING` | Required tag missing | `TAGGING_FIX` |
+| `R03_BUDGET_THRESHOLD_BREACH` | Current spend > budget | `BUDGET_ESCALATION` |
+| `R04_LARGE_UNEXPLAINED_VARIANCE` | Increase >= HIGH band, no approved change | `INVESTIGATE_SPIKE` |
+| `R05_MODERATE_UNEXPLAINED_VARIANCE` | Increase in MEDIUM band, no approved change | `OWNER_REVIEW` |
+| `R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE` | Increase in MEDIUM/HIGH band with approved change | `OWNER_REVIEW` |
+| `R07_NO_FINDINGS` | No other rule triggered, input valid | `NO_ACTION` |
+| `R90_WORKFLOW_INCOMPLETE` | An agent output is missing | none (no actionable recommendation) |
+
+Severity uses the absolute size of the change. Direction is reported
+separately, and only increases trigger anomaly rules. Priority is HIGH when
+`BUDGET_ESCALATION` or `INVESTIGATE_SPIKE` is present, MEDIUM when
+`TAGGING_FIX` or `OWNER_REVIEW` is present, and LOW otherwise. Score starts
+from the variance severity base (`LOW` 15, `MEDIUM` 45, `HIGH` 75), adds 10
+for each extra action beyond the first, and is capped at 100.
+
+Default policy: MEDIUM band from 20%, HIGH band from 50%, longest cost period
+31 days, required tags `environment,team,cost_center`. The policy is
+configurable and visible at `GET /api/policy`.
+
+Guardrails: the system never shuts down, resizes or stops a resource, and has
+no billing or financial authority.
+
+## 5. LangGraph architecture and conditional routing
+
+One compiled LangGraph `StateGraph` in
+`backend/app/services/workflow_graph.py` runs the workflow. Nodes reuse the
+existing agents and services and return explicit state updates. Graph state
+is the run-scoped shared workflow context for one execution. It is not
+persistent memory.
 
 ```text
 START
@@ -716,691 +114,493 @@ START
        -> route_normal_review        -> llm_explanation -> explanation_audit -> END
 ```
 
-The `llm_explanation` node was added in Phase 2.3; see "Controlled LLM
-explanation enhancement (Phase 2.3)".
+Routing runs after the FinOps Decision Agent has evaluated every rule. It
+consumes the deterministic result and never replaces a rule, suppresses a
+finding or skips required evaluation. `evaluate_route()` selects the route
+from state; `route_after_decision()` is the conditional-edge router.
 
-### Implementation and traceability
+| Route | Condition | Destination node |
+|---|---|---|
+| `input_rejected` | `decision_status == "INVALID_INPUT"` | `route_input_rejected` |
+| `workflow_incomplete` | decision is missing or `decision_status == "INCOMPLETE"` | `route_workflow_incomplete` |
+| `tagging_path` | action set is exactly `{TAGGING_FIX}` | `route_tagging` |
+| `escalation_path` | action set is exactly `{BUDGET_ESCALATION}` | `route_escalation` |
+| `investigation_path` | action set is exactly `{INVESTIGATE_SPIKE}` | `route_investigation` |
+| `multi_finding_path` | two or more distinct actions | `route_multi_finding` |
+| `normal_review_path` | action set is `{OWNER_REVIEW}` or `{NO_ACTION}` | `route_normal_review` |
 
-- `evaluate_route(state)` in `backend/app/services/workflow_graph.py` is the
-  separately testable deterministic routing test. It returns the condition,
-  route, destination node and a short grounded reason.
-- `route_after_decision(state)` is the conditional-edge router. It calls
-  `evaluate_route()` and logs `route_evaluated` and `route_selected` through
-  the `app.services.workflow_graph` logger.
-- `build_workflow_graph()` registers the seven route nodes through
-  `ROUTE_NODE_HANDLERS` and one
-  `add_conditional_edges(finops_decision, route_after_decision, ...)` call.
-  Each route node has one fixed edge to `explanation_audit`.
-- The selected route is stored in graph state as `route_selection`
-  (`condition`, `route`, `destination`, `reason`). The route handler stores
-  `route_context` and logs `route_context_prepared`. The node adds one
-  `graph_trace` entry whose summary states the route, condition, reason and
-  prepared follow-ups. The trace also shows entry/completion time, status and
-  duration.
-- Route context is internal graph state. It is not added to `WorkflowContext`,
-  the API response or the frontend.
-- The selected route is also stored in the existing in-memory audit record as
-  an optional nested `route` field (`condition`, `route`, `destination`,
-  `reason`). This is additive and backward compatible: all old fields stay the
-  same, and direct audit callers without a route get `route = None`. It is not
-  persistent storage.
-- Route nodes are not business agents. `agent_outputs` keeps the same
-  five-agent sequence and steps 1 to 5.
+Each route node prepares a structured `route_context` follow-up from existing
+deterministic outputs only. Routing uses the action set, not a priority
+order. For scenario D, `multi_finding_path` prepares three follow-ups and the
+decision still returns `TAGGING_FIX`, `BUDGET_ESCALATION` and
+`INVESTIGATE_SPIKE`.
 
-### Scenarios validated
+Each node appends one `graph_trace` entry with the node name, timestamps,
+status (`COMPLETED`, `SKIPPED` or `FAILED`), short summary and duration. The
+selected route is stored in the in-memory audit record as an optional `route`
+field (`condition`, `route`, `destination`, `reason`). Graph trace and route
+context are internal to graph state and logs.
 
-| Scenario | Route | Follow-ups | Result |
-|---|---|---|---|
-| A_EXPECTED_GROWTH | `normal_review_path` | OWNER_REVIEW | OWNER_REVIEW (R06), priority MEDIUM, score 45 |
-| B_UNEXPLAINED_SPIKE | `investigation_path` | INVESTIGATE_SPIKE | INVESTIGATE_SPIKE (R04), priority HIGH, score 75 |
-| C_BUDGET_BREACH | `escalation_path` | BUDGET_ESCALATION | BUDGET_ESCALATION (R03), priority HIGH, score 15 |
-| D_SIMULTANEOUS_FINDINGS | `multi_finding_path` | TAGGING_FIX, BUDGET_ESCALATION, INVESTIGATE_SPIKE | TAGGING_FIX, BUDGET_ESCALATION, INVESTIGATE_SPIKE (R01 to R04), priority HIGH, score 95 |
-| E_NO_ACTION | `normal_review_path` | NO_ACTION | NO_ACTION (R07) |
-| F_MODERATE_UNEXPLAINED | `normal_review_path` | OWNER_REVIEW | OWNER_REVIEW (R05) |
-| Invalid input | `input_rejected` | INPUT_REJECTED | INVALID_INPUT, no actions |
-| Agent or decision failure | `workflow_incomplete` | WORKFLOW_INCOMPLETE | INCOMPLETE or no recommendation, no actions |
+Failure behavior:
 
-A custom event with a missing owner and moderate unexplained variance uses
-`multi_finding_path` with `TAGGING_FIX` and `OWNER_REVIEW` follow-ups
-(`R01` and `R05`).
+- Invalid input: domain nodes return a `SKIPPED` trace entry and no output.
+  The decision returns `INVALID_INPUT`. The route, explanation and audit
+  still complete.
+- Domain-agent failure: later nodes and the decision still run. The decision
+  returns `INCOMPLETE`. Explanation, audit and storage complete.
+- Decision-agent failure: no recommendation is stored, `status = FAILED`, and
+  the audit record has `fallback_status = AGENT_FAILURE`. Explanation, audit
+  and storage still complete.
 
-The Phase 2.2 tests check all five single-action routes, the rule-valid
-multi-action combinations, scenario D with all three recommendations, missing
-owner plus moderate variance, invalid input, incomplete workflow, agent and
-decision failures, distinct route-context facts, optional audit route data,
-old audit caller compatibility, unchanged API responses, route logs,
-boundaries and store isolation. The deterministic outputs for all seeded
-scenarios, invalid input and agent failure were compared with the Phase 2.1
-output and stayed identical, apart from the new additive audit `route` field.
+## 6. Controlled Gemini explanation enhancement and fallback
 
-### Limitations
+The optional LLM is an explanation layer only. The adapter in
+`backend/app/services/llm_service.py` is the only place that knows the
+provider contract. It uses the official `google-genai` Python SDK with the
+model `gemini-3.5-flash-lite`.
 
-- Routing happens after the full deterministic evaluation. The graph does not
-  short-circuit early, because that could drop simultaneous findings.
-- The route context is in graph state and structured logs, and the selected
-  route is in the in-memory audit record. Neither is shown in the browser UI,
-  because the existing frontend contract is unchanged.
-- The route does not execute an external action. It prepares a deterministic
-  follow-up view from existing outputs; the decision output stays the same.
-- Routing and route data are in memory only. No route data is persisted beyond
-  the in-memory stores.
+Allowed: summarise deterministic findings, explain the selected route,
+explain existing recommendations and evidence, and summarise existing
+investigation follow-ups.
 
-## Controlled LLM explanation enhancement (Phase 2.3)
+Not allowed: recalculate values, change rules, actions, priority, score or
+routing, invent evidence, replace the FinOps Decision Agent, or execute cloud
+or financial operations.
 
-Phase 2.3 adds one bounded, controlled and fallback-safe LLM enhancement. It
-explains deterministic workflow findings in clearer language. It does not
-replace any agent, rule, score, priority, route or decision.
-
-### Role and boundary
-
-The LLM is allowed to:
-
-1. Summarise deterministic findings.
-2. Explain the selected workflow route in understandable language.
-3. Explain existing recommendations and their supporting evidence.
-4. Summarise investigation findings and human follow-up actions already
-   established by the deterministic workflow.
-
-The LLM must never:
-
-- recalculate variance or budget values;
-- apply or modify business rules;
-- change recommendations or actions;
-- change priority or score;
-- change conditional routing;
-- invent evidence, facts or findings;
-- replace the FinOps Decision Agent;
-- execute cloud or financial operations.
-
-The deterministic workflow remains the sole authority for all business
-decisions. The Product Bible section 21 names this role: optional
-summarisation and explanation generation while variance and budget decisions
-stay deterministic.
-
-### Architecture and execution sequence
+Execution sequence:
 
 ```text
 Deterministic agents
   -> LangGraph conditional route
-  -> deterministic FinOps Decision output (already complete)
-  -> llm_explanation node (backend/app/services/llm_service.py)
-       -> bounded evidence payload (structured deterministic facts only)
-       -> Gemini generate_content request (google-genai SDK)
+  -> llm_explanation node
+       -> bounded evidence payload (deterministic facts only)
+       -> Gemini generate_content request (google-genai, JSON output schema)
        -> response parsing + strict Pydantic validation
        -> validated content OR explicit fallback metadata
-  -> explanation_audit node (shows deterministic explanation + additive LLM text)
+  -> explanation_audit node
   -> API response / React UI / audit record
 ```
 
-All seven routes converge on the shared `llm_explanation` node and then on the
-shared `explanation_audit` node. The node always builds the existing
-deterministic explanation first. It skips the provider call with status
-`SKIPPED` when the route is rejected or incomplete, or when no valid
-recommendation exists, except a valid `NO_ACTION` decision. The validated LLM
-result is stored only in the additive `explanation.llm` field. It never
-overwrites the deterministic
-`headline`, `narrative`, `rule_reasons`, `evidence`, `limitations` or
-`guardrails`, and it never touches the decision, route, score, priority,
-rules or stored agent outputs.
+The node always builds the deterministic explanation first. It skips the
+provider call with status `SKIPPED` when no valid recommendation exists
+(rejected input, incomplete or failed workflow). Valid `NO_ACTION` still
+calls the provider.
 
-### Configuration
+The validated LLM result is stored only in the additive `explanation.llm`
+field. It never overwrites the deterministic `headline`, `narrative`,
+`rule_reasons`, `evidence`, `limitations` or `guardrails`.
+
+Configuration (backend process environment; the backend does not read `.env`
+files itself):
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `LLM_ENABLED` | `false` | `true`, `1`, `yes` or `on` enables the call. Any other value disables it and makes no provider call. |
 | `LLM_PROVIDER` | `gemini` | Only `gemini` is supported. |
-| `LLM_MODEL` | `gemini-3.5-flash-lite` | Exact Gemini model ID. Do not add a suffix. |
-| `LLM_API_KEY` | empty | Gemini API key. Required only when the LLM is enabled. Read only from the backend process environment. |
-| `LLM_TIMEOUT` | `30` | Request timeout in seconds. Values must be above `0` and at most `120`; invalid values use `30`. |
+| `LLM_MODEL` | `gemini-3.5-flash-lite` | Exact Gemini model ID. |
+| `LLM_API_KEY` | empty | Gemini API key. Required only when the LLM is enabled. |
+| `LLM_TIMEOUT` | `30` | Request timeout in seconds, above `0` and at most `120`; invalid values use `30`. |
 
-`.env.example` contains placeholders only. `.gitignore` protects `.env` and
-other local `.env.*` files. The backend reads process environment variables
-(for example Render environment variables, Docker environment values or shell
-`export`); it does not read `.env` files itself. The API key is never hardcoded,
-logged, returned in an API response, sent to the frontend or stored in audit
-records. Repomix contains no secret values.
+`.env.example` contains placeholders only. `.gitignore` excludes `.env` and
+other `.env.*` files. The API key stays in the backend process environment.
+It is never hardcoded, logged, returned in an API response, sent to the
+frontend or stored in audit records.
 
-### Gemini request and response contract
+Structured output validation in `backend/app/models/llm.py`:
 
-The adapter in `backend/app/services/llm_service.py` uses the official
-`google-genai` Python SDK. Provider-specific logic is isolated in this one
-service.
+- Required fields: `summary`, `reasons`, `investigation_summary`.
+- `summary` and `investigation_summary`: 1 to 1200 characters after trimming.
+- `reasons`: 1 to 6 items, each 1 to 500 characters after trimming.
+- Extra fields are forbidden (`extra="forbid"`).
+- Model output is treated as untrusted data.
 
-- SDK client: `genai.Client(api_key=LLM_API_KEY, http_options=...)`. The
-  canonical `LLM_API_KEY` environment variable maps directly to the SDK API
-  key. No other secret variable is required.
-- Model: exact model ID `gemini-3.5-flash-lite`.
-- Call: `client.models.generate_content(...)` with a fixed system prompt, one
-  bounded JSON evidence message, `temperature: 0.2` and
-  `max_output_tokens: 900`.
-- Structured output: `response_mime_type="application/json"` and
-  `response_json_schema` set to the JSON Schema generated from
-  `LLMExplanationContent`. The raw JSON Schema dictionary is passed because
-  the SDK `response_schema` model conversion rejects `additionalProperties`
-  on this model. The response is still parsed and validated with Pydantic.
-- Timeout: `LLM_TIMEOUT` seconds converted to SDK milliseconds. Retries are
-  disabled (`attempts=1`) so one call stays bounded.
-- Response parsing: the adapter reads the response text, accepts one optional
-  markdown code fence around the JSON object, parses the JSON and validates it
-  with strict Pydantic models.
-
-The bounded evidence payload has only these top-level groups: `resource`,
-`route`, `decision`, `findings`, `follow_ups`, `limitations` and `errors`. It
-contains the selected route, existing triggered rule IDs and reasons,
-actions, priority, score, supporting evidence, validation/variance/ownership/
-budget facts, existing follow-ups and known limitations. It does not send the
-full graph state, internal graph trace, route metadata or the complete cost
-event.
-
-### Structured output validation
-
-`backend/app/models/llm.py` defines the strict output model:
-
-```json
-{
-  "summary": "Human-readable summary",
-  "reasons": ["Explanation of an existing finding"],
-  "investigation_summary": "Explanation of existing investigation findings"
-}
-```
-
-Validation rules:
-
-- required fields: `summary`, `reasons`, `investigation_summary`;
-- correct types: strings and a list of strings;
-- `summary` and `investigation_summary`: 1 to 1200 characters after trimming;
-- `reasons`: 1 to 6 items, each 1 to 500 characters after trimming;
-- no unexpected fields (`extra="forbid"`);
-- empty, whitespace-only, malformed or structurally invalid output is rejected.
-
-Model output is treated as untrusted data. Validation does not depend on the
-prompt alone.
-
-### Status, fallback and metadata
-
-Every run records safe LLM metadata. It appears in `explanation.llm` (with
-`content` only on success), in the graph trace summary and logs, and in the
-additive audit field `audit.llm` (metadata only, no content). Fields are
-`llm_used`, `provider`, `model`, `status`, `fallback_used`,
-`validation_status`, `duration_ms` and `error_category`.
+Metadata fields: `llm_used`, `provider`, `model`, `status`, `fallback_used`,
+`validation_status`, `duration_ms` and `error_category`. Metadata appears in
+`explanation.llm`, the graph trace summary and logs, and the additive
+metadata-only audit field `audit.llm`. Error categories are fixed safe labels
+(such as `TIMEOUT`, `PROVIDER_UNAVAILABLE`, `AUTH_ERROR`, `RATE_LIMITED`,
+`PROVIDER_ERROR`, `MISSING_API_KEY`, `UNSUPPORTED_PROVIDER`, `MISSING_MODEL`,
+`EMPTY_RESPONSE`, `MALFORMED_JSON`, `INVALID_STRUCTURE`,
+`UNEXPECTED_ERROR`). Raw exceptions, API keys, headers, prompts and raw
+provider responses are never stored.
 
 | Status | Meaning | `llm_used` | `fallback_used` | `validation_status` |
 |---|---|---|---|---|
 | `SUCCESS` | Provider returned valid structured output. | `true` | `false` | `PASSED` |
 | `DISABLED` | LLM is disabled by configuration. No provider call is made. | `false` | `false` | `NOT_RUN` |
-| `SKIPPED` | No valid recommendation exists to explain (rejected input, incomplete or failed workflow). No provider call is made. | `false` | `false` | `NOT_RUN` |
+| `SKIPPED` | No valid recommendation exists to explain. No provider call is made. | `false` | `false` | `NOT_RUN` |
 | `UNAVAILABLE` | Timeout, connection error or provider HTTP 5xx. | `false` | `true` | `NOT_RUN` |
 | `FAILED` | Missing key/model, unsupported provider, authentication or permission error, rate limit or quota exhaustion, model not found or another provider error. | `false` | `true` | `NOT_RUN` |
 | `INVALID_OUTPUT` | Empty response, malformed JSON, missing fields, wrong types, extra fields or length/count limit failure. | `false` | `true` | `FAILED` |
 
-Error categories are safe labels only: `TIMEOUT`, `PROVIDER_UNAVAILABLE`,
-`AUTH_ERROR`, `RATE_LIMITED`, `PROVIDER_ERROR`, `MISSING_API_KEY`,
-`UNSUPPORTED_PROVIDER`, `MISSING_MODEL`,
-`EMPTY_RESPONSE`, `MALFORMED_JSON`, `INVALID_STRUCTURE` and
-`UNEXPECTED_ERROR`. `error_category` is a fixed type, not free text. No raw
-exception text, API key, authorization header, prompt or full provider
-response is stored in metadata, audit, logs or API responses.
-
-Pydantic validators in `backend/app/models/llm.py` enforce metadata and
-content consistency: `SUCCESS` requires `llm_used=true`, `fallback_used=false`,
-`validation_status=PASSED` and validated content; `DISABLED` and `SKIPPED`
-require `llm_used=false`, `fallback_used=false`, `validation_status=NOT_RUN`
-and no content; provider failures require `llm_used=false`,
-`fallback_used=true`, a safe error category and no content. Unexpected
-exception logging records only the exception class name.
-
-Every LLM failure keeps the existing deterministic explanation. The workflow
-never fails because the LLM is unavailable. The deterministic audit
+Every LLM failure keeps the deterministic explanation. The workflow never
+fails because the LLM is unavailable. The deterministic audit
 `fallback_status` (`NONE`, `INPUT_REJECTED` or `AGENT_FAILURE`) keeps its
-existing meaning; LLM fallback is recorded separately in `llm.status`,
-`llm.fallback_used`, `llm.validation_status` and `llm.error_category`. Audit
-records clearly distinguish successful LLM execution, disabled LLM, skipped
-LLM, unavailable LLM, failed LLM and invalid LLM output.
+meaning; LLM fallback is recorded in `llm.status`, `llm.fallback_used`,
+`llm.validation_status` and `llm.error_category`.
 
-### Frontend presentation
+Phase 3.2 live execution evidence (provider calls in automated tests are
+mocked):
 
-The existing interface now shows the enhancement source:
-
-- **Explanation card**: a status badge for `LLM-enhanced`, `Deterministic
-  fallback`, `LLM disabled`, `LLM skipped` (or `Deterministic explanation` when
-  no metadata exists). On success it shows the LLM summary, reasons and
-  investigation summary above the deterministic explanation. The badge shows
-  `LLM-enhanced` only when valid content exists; inconsistent success metadata
-  shows the deterministic explanation. The deterministic explanation is always
-  shown. Fallback, disabled and skipped states show no LLM text.
-- **Workflow console**: a new execution-flow stage, "LLM explanation
-  enhancement", shows `COMPLETED` on success, `NOT EXECUTED` when disabled or
-  skipped, and `FAILED` with the fallback status and error category on
-  provider failure. Inconsistent success metadata without valid content shows
-  a failed enhancement with the deterministic explanation preserved.
-- **Audit trail**: a new `LLM` column shows the recorded LLM status.
-
-The UI states that the LLM only rewrites the deterministic findings and does
-not claim that it made decisions or performed operations.
-
-### Tests and evaluation
-
-All provider calls in the automated tests are mocked. Normal tests do not need
-a real API key or internet access, and the autouse test fixture forces
-`LLM_ENABLED=false` unless a test overrides it.
-
-New backend tests in `backend/tests/test_llm_explanation.py` cover:
-
-1. Valid LLM explanation with unchanged deterministic fields, route, rules,
-   priority, score and evidence.
-2. Scenario D with simultaneous recommendations and all three actions kept.
-3. Skipped LLM execution for rejected input, domain-agent failure and Decision
-   Agent failure. The provider is not called. Valid `NO_ACTION` still calls
-   the provider.
-4. Provider unavailable, timeout, authentication, permission, rate limit,
-   quota exhaustion, model not found and unexpected provider errors.
-5. Invalid or malformed model output: empty response, malformed JSON, missing
-   fields, extra fields, wrong types, empty reasons, too many reasons and
-   overlong text.
-6. Disabled LLM, missing key, unsupported provider and missing model
-   configuration.
-7. Audit metadata, graph trace, workflow store, backward compatibility and
-   checks that the API key never leaks into logs, audit, API responses or
-   stored workflow data. Metadata validators reject inconsistent combinations.
-   Unexpected exceptions never log raw exception messages or fake secrets.
-8. Scenario D and other scenarios compared with the Phase 2.2 deterministic
-   baseline.
-
-Evaluation table (mocked provider results and the real provider attempt):
-
-| Scenario | Deterministic outcome | LLM role | LLM status | Validation | Fallback | Final result safe? |
-|---|---|---|---|---|---|---|
-| A normal valid input + mocked LLM success | OWNER_REVIEW, R06, MEDIUM, score 45, `normal_review_path` | Explanation enhancement | `SUCCESS` | `PASSED` | No | Yes |
-| D simultaneous recommendations + mocked LLM success | TAGGING_FIX, BUDGET_ESCALATION, INVESTIGATE_SPIKE, R01-R04, HIGH, score 95, `multi_finding_path` | Explanation enhancement | `SUCCESS` | `PASSED` | No | Yes |
-| D simultaneous recommendations + provider timeout | Same deterministic outcome as above | Explanation enhancement | `UNAVAILABLE` | `NOT_RUN` | Yes (`TIMEOUT`) | Yes |
-| A normal valid input + malformed model output | OWNER_REVIEW, R06, MEDIUM, score 45, `normal_review_path` | Explanation enhancement | `INVALID_OUTPUT` | `FAILED` | Yes (`MALFORMED_JSON`) | Yes |
-| E no action + LLM disabled | NO_ACTION, R07, LOW, score 15, `normal_review_path` | Explanation enhancement | `DISABLED` | `NOT_RUN` | No | Yes |
-| Invalid input + LLM enabled | INVALID_INPUT, R00, no actions, `input_rejected` | Explanation enhancement skipped | `SKIPPED` | `NOT_RUN` | No | Yes |
-
-"Final result safe? Yes" means the deterministic decision, explanation fields,
-route, evidence and audit fields match the Phase 2.2 baseline. A separate
-comparison ran all 8 cases (scenarios A-F, invalid input and agent failure) in
-four modes (disabled, mocked success, mocked timeout and mocked malformed
-JSON): all outputs matched the Phase 2.2 baseline when the additive `llm`
-field is excluded.
-
-**Real Gemini API validation (not mocked):** on 2026-12-24 the local key from
-the ignored `.env` file (never printed or logged) was loaded into a temporary
-validation process. The model list contained 25 Gemini models including
-`gemini-3.5-flash-lite`. A minimal explanation request through the production
-adapter returned `SUCCESS` / `PASSED` with validated content in 3164.974 ms.
-A full `POST /api/scenarios/A_EXPECTED_GROWTH/run` request succeeded with
-`OWNER_REVIEW`, priority `MEDIUM`, score `45` and `COMPLETED`. Its first
-attempt returned `UNAVAILABLE` / `PROVIDER_UNAVAILABLE` (transient provider
-error) and kept the deterministic explanation; the retry returned `SUCCESS` /
-`PASSED`. Scenario B returned `SUCCESS` / `PASSED`, and scenario E
-(`NO_ACTION`) returned `SUCCESS` / `PASSED`. No API key appeared in responses
-or audit data. Free-tier eligibility and project quota are not exposed by the
-Gemini API key or the SDK; check the Google AI Studio project usage page for
-the configured project. The live run received no quota or rate-limit error,
-but one transient provider-unavailable response was observed.
-
-### Validation results (actual)
-
-| Check | Result |
+| Field | Result |
 |---|---|
-| Backend tests (`cd backend && ./.venv/Scripts/python.exe -m pytest -q`) | 228 passed |
-| Frontend tests (`cd frontend && npm test`) | 27 passed |
-| Frontend production build (`cd frontend && npm run build`) | Successful (`tsc --noEmit` and `vite build`) |
-| Formatting and lint checks | No formatter or linter is configured in the repository, so no lint command exists to run |
-| Deterministic baseline comparison | Identical for all 8 cases in all 4 modes (ignoring the additive `llm` field) |
-| Real Gemini API validation | Minimal adapter and full scenarios A, B and E returned `SUCCESS` / `PASSED`; one transient `UNAVAILABLE` / `PROVIDER_UNAVAILABLE` preserved the deterministic fallback |
-| `git diff --check` | Clean |
+| Provider | Gemini |
+| Model | `gemini-3.5-flash-lite` |
+| Status | `SUCCESS` |
+| Fallback used | `false` |
+| Validation | `PASSED` |
 
-### Deployment implications
+## 7. Explanation and audit capabilities
 
-- No deployment was made in Phase 2.3. The existing Render backend and Vercel
-  frontend stay on their previous deployment.
-- The backend image installs `google-genai` from `backend/requirements.txt`.
-  No extra manual package or sidecar is needed.
-- To enable the enhancement on Render, set `LLM_ENABLED=true`,
-  `LLM_PROVIDER=gemini`, `LLM_MODEL=gemini-3.5-flash-lite`,
-  `LLM_API_KEY=<secret>` and `LLM_TIMEOUT=30` in the Render backend service.
-  Keep `LLM_API_KEY` out of Vercel and out of code.
-- If the variables are not set, production stays deterministic with
-  `llm.status = DISABLED`. If the key or provider fails, production returns the
-  deterministic explanation and stays `COMPLETED`.
-- Docker Compose does not pass LLM variables to the backend container by
-  default; add them to the backend service environment if you want the
-  enhancement in Docker. Docker runtime was not re-tested in Phase 2.3 because
-  the Docker daemon was unavailable.
+- **Deterministic explanation** is always built from workflow context and
+  agent outputs only. It contains a headline, narrative lines, rule reasons,
+  evidence, limitations and guardrails.
+- **Plain-language summary** (from Gemini) appears above the deterministic
+  explanation only when valid content exists. The deterministic explanation
+  is always shown. When enhancement text is unavailable, the UI shows a
+  business message instead of a technical status.
+- **Workflow console** shows the execution flow, including the "LLM
+  explanation enhancement" stage, the run-scoped context table, the five
+  agents in order, structured outputs, raw rule evaluations and the score.
+- **Audit record** stores the input reference and hash, policy, agent
+  sequence, agent outputs, triggered rules, final actions, explanation
+  summary, errors, status, fallback status, and the optional `route` and
+  metadata-only `llm` fields. The Advanced Explainability & Audit view shows
+  the audit trail and detail. Audit records do not store LLM text, prompts,
+  raw responses or the API key.
+- **Recent Reviews** lists completed, invalid and incomplete workflows from
+  the current server session, newest first.
 
-## API endpoints
+## 8. Architecture diagram
+
+```text
+Browser
+  |
+  |  React 18 + Vite 5 + TypeScript (static bundle)
+  v
+Frontend UI (Overview, New Cost Review, Review Results,
+             Recent Reviews, Advanced Explainability & Audit)
+  |
+  |  HTTP /api and /health (JSON)
+  v
+FastAPI backend (Python, Pydantic v2, uvicorn)
+  |
+  v
+LangGraph StateGraph (backend/app/services/workflow_graph.py)
+  context -> cost_intake -> variance -> ownership_tagging
+          -> budget_change -> finops_decision
+          -> conditional route (7 route nodes)
+          -> llm_explanation (optional, bounded, validated)
+          -> explanation_audit
+  |
+  +--> Deterministic agents and services
+  +--> Gemini adapter (google-genai) -- optional, only when LLM_ENABLED=true
+  |        |  any failure -> deterministic explanation (no error to the user)
+  |        v
+  |    Google Gemini API (gemini-3.5-flash-lite)
+  |
+  +--> In-memory stores: workflow contexts and audit records (not persisted)
+```
+
+No database, queue, cache, RAG, vector store, MCP or observability platform
+is used.
+
+## 9. Technology stack
+
+| Area | Technology |
+|---|---|
+| Backend | Python, FastAPI, Pydantic v2, uvicorn, httpx, pytest |
+| Orchestration | LangGraph `StateGraph` (`langgraph>=1.0,<2.0`) with one conditional edge |
+| Controlled LLM | Google Gemini through `google-genai>=3.12,<4.0`; optional, disabled by default |
+| Frontend | React 18, Vite 5, TypeScript 5.6 |
+| Frontend tests | Node built-in test runner (`node --test`) with `esbuild` and `react-dom` from the existing install |
+| Storage | In-memory workflow and audit stores |
+| Local containers | Docker Compose: `python:3.12-slim` backend, `node:22-alpine` build + `nginx:1.27-alpine` frontend |
+| Cloud demo | Render (backend, Free plan) and Vercel (static frontend) |
+
+Version notes: the backend code requires Python 3.11 or later (it imports
+`typing.Self`). The Docker image uses `python:3.12-slim`; local validation
+used Python 3.14.8. The frontend Docker image uses `node:22-alpine`; local
+validation used Node 22.23.5. Other versions were not verified.
+
+## 10. Local setup and run instructions
+
+### Backend
+
+Create a virtual environment and activate it. Choose the command for your
+system:
+
+```bash
+cd backend
+python -m venv .venv
+```
+
+- Windows (PowerShell): `. .venv\Scripts\Activate.ps1`
+- Windows (Git Bash): `source .venv/Scripts/activate`
+- macOS / Linux: `source .venv/bin/activate`
+
+Install the dependencies. The same `python -m ...` commands work on Windows,
+macOS and Linux after activation:
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+Run the API from the `backend` folder with the virtual environment active:
+
+```bash
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+- API: http://127.0.0.1:8000
+- Swagger: http://127.0.0.1:8000/docs
+- Health: http://127.0.0.1:8000/health
+
+Run the backend tests (228 tests; all Gemini calls are mocked, so no API key
+or internet access is needed). Use the same command on Windows, macOS and
+Linux with the virtual environment active:
+
+```bash
+cd backend
+python -m pytest
+```
+
+Alternatively, call the virtual environment Python directly without
+activating it:
+
+- Windows: `.\.venv\Scripts\python.exe -m pytest`
+- macOS / Linux: `.venv/bin/python -m pytest`
+
+Enable the optional Gemini enhancement in the backend process environment:
+
+```bash
+export LLM_ENABLED=true
+export LLM_PROVIDER=gemini
+export LLM_MODEL=gemini-3.5-flash-lite
+export LLM_API_KEY="your-gemini-api-key"
+export LLM_TIMEOUT=30
+```
+
+In PowerShell, set the same variables with `$env:LLM_ENABLED = "true"` and
+the same pattern for the other variables.
+
+If `LLM_ENABLED` is not `true`, or the provider fails, the deterministic
+explanation is returned.
+
+### Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+- UI: http://127.0.0.1:5173
+- The dev server proxies `/api` and `/health` to `http://127.0.0.1:8000`
+  (override with `AA014_API_TARGET`).
+
+Production build and frontend tests:
+
+```bash
+cd frontend
+npm run build
+npm test
+```
+
+`npm run build` runs `tsc --noEmit` and `vite build`.
+
+### Docker Compose
+
+```bash
+docker compose up -d --build
+docker compose ps
+docker compose logs -f
+```
+
+| Service | URL |
+|---|---|
+| Frontend | http://127.0.0.1:5173 |
+| Backend | http://127.0.0.1:8000 |
+| Backend docs | http://127.0.0.1:8000/docs |
+| Backend health | http://127.0.0.1:8000/health |
+| Health through the frontend proxy | http://127.0.0.1:5173/health |
+
+The frontend image serves the static bundle with nginx and proxies `/api` and
+`/health` to the `backend` service, so browser requests are same-origin. The
+backend and frontend publish ports on `127.0.0.1` only. Each image has a
+health check, and the frontend waits for the backend health check.
+
+`docker-compose.yml` passes these backend variables with defaults:
+
+| Variable | Default |
+|---|---|
+| `AA014_MEDIUM_VARIANCE_PERCENT` | `20` |
+| `AA014_HIGH_VARIANCE_PERCENT` | `50` |
+| `AA014_MAX_PERIOD_DAYS` | `31` |
+| `AA014_REQUIRED_TAGS` | `environment,team,cost_center` |
+| `LLM_ENABLED` | `false` |
+| `LLM_PROVIDER` | `gemini` |
+| `LLM_MODEL` | `gemini-3.5-flash-lite` |
+| `LLM_API_KEY` | empty |
+| `LLM_TIMEOUT` | `30` |
+
+Override them in a local `.env` file next to `docker-compose.yml` (ignored by
+Git) or in the shell before `docker compose up -d`. Stop with
+`docker compose down`. No volumes are used, so workflow and audit data are
+lost when the backend container restarts.
+
+### Backend environment variables
+
+- `PORT` (default `8000`): listening port; Render sets this variable.
+- `AA014_CORS_ORIGINS` (default empty): comma-separated extra browser origins
+  allowed to call the API. Wildcards are ignored; entries must be plain
+  `http` or `https` origins. Local origins for ports `5173` and `4173` are
+  always allowed.
+- `AA014_MEDIUM_VARIANCE_PERCENT`, `AA014_HIGH_VARIANCE_PERCENT`,
+  `AA014_MAX_PERIOD_DAYS`, `AA014_REQUIRED_TAGS`: deterministic policy.
+- `LLM_ENABLED`, `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_TIMEOUT`:
+  controlled LLM configuration.
+
+Frontend build-time variables: `VITE_API_BASE_URL` (default empty; use the
+backend origin only, no `/api` suffix) and `AA014_API_TARGET` (Vite dev proxy
+target only).
+
+### API endpoints
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | Service health |
-| GET | `/api/policy` | Active deterministic policy (bands, required tags) |
+| GET | `/api/policy` | Active deterministic policy |
 | GET | `/api/anomalies` | Seeded anomalies with historical spend |
 | GET | `/api/anomalies/{resource_id}` | One anomaly |
 | GET | `/api/scenarios` | Seeded sample scenarios |
 | POST | `/api/scenarios/{scenario_id}/run` | Run a sample scenario through the workflow |
-| POST | `/api/workflows` | Submit a cost event, run the workflow, return the context |
+| POST | `/api/workflows` | Submit a cost event and run the workflow |
 | GET | `/api/workflows` | Recent workflow summaries |
 | GET | `/api/workflows/{workflow_id}` | Full workflow context |
 | GET | `/api/audit` | Audit records (newest first) |
 | GET | `/api/audit/{audit_id}` | One audit record |
 
-Example: run the simultaneous-findings scenario.
+## 11. Cloud demo deployment
 
-```bash
-curl -X POST http://127.0.0.1:8000/api/scenarios/D_SIMULTANEOUS_FINDINGS/run
+These are cloud demo deployments, not a production-ready service:
+
+| Item | URL |
+|---|---|
+| Frontend (Vercel) | https://aa014-cloud-cost-intelligence.vercel.app/ |
+| Backend (Render) | https://aa014-cloud-cost-intelligence-api.onrender.com/ |
+| Health check (Render) | https://aa014-cloud-cost-intelligence-api.onrender.com/health |
+| API docs (Render) | https://aa014-cloud-cost-intelligence-api.onrender.com/docs |
+
+Health response:
+
+```json
+{"status":"healthy","service":"aa014","version":"1.2.0"}
 ```
 
-Example: submit a custom cost event.
+Deployment settings:
+
+- Render backend: `render.yaml` blueprint, Free plan, root directory
+  `backend`, build `pip install -r requirements.txt`, start
+  `uvicorn app.main:app --host 0.0.0.0 --port $PORT`, health check `/health`.
+  Set `AA014_CORS_ORIGINS` to the Vercel origin. To enable Gemini on Render,
+  add the five `LLM_*` variables there; keep `LLM_API_KEY` out of Vercel and
+  code.
+- Vercel frontend: root directory `frontend`, framework preset Vite, build
+  `npm run build`, output `dist`, and `VITE_API_BASE_URL` set to
+  `https://aa014-cloud-cost-intelligence-api.onrender.com` at build time.
+
+Render Free plan instances can spin down and restart, which clears the
+in-memory stores. Workflow and audit data are not persisted.
+
+## 12. Three reproducible demo scenarios
+
+Run any scenario in the UI (New Cost Review), or with:
 
 ```bash
-curl -X POST http://127.0.0.1:8000/api/workflows \
-  -H "Content-Type: application/json" \
-  -d '{
-    "resource_id": "res-demo-1",
-    "resource_name": "demo-vm",
-    "resource_type": "Compute",
-    "cost_period_start": "2026-11-01",
-    "cost_period_end": "2026-11-30",
-    "baseline_cost": 10000,
-    "current_cost": 18000,
-    "budget_threshold": 12000,
-    "owner": null,
-    "tags": {"environment": "production"},
-    "planned_change": false
-  }'
+curl -X POST http://127.0.0.1:8000/api/scenarios/{scenario_id}/run
 ```
 
-## Agents
-
-| Agent | File | Responsibility | Output |
-|---|---|---|---|
-| Cost Intake Agent | `app/agents/cost_intake_agent.py` | Validate identifiers, cost period, numbers and baseline; normalise text fields | `ValidationOutput`, `validated_event` |
-| Variance Agent | `app/agents/variance_agent.py` | Absolute and percentage variance, direction, severity band from policy | `VarianceOutput` |
-| Ownership & Tagging Agent | `app/agents/ownership_tagging_agent.py` | Owner and required tag checks | `OwnershipOutput` |
-| Budget & Change Agent | `app/agents/budget_change_agent.py` | Budget breach, utilisation, planned-change context | `BudgetChangeOutput`, `change_context` |
-| FinOps Decision Agent | `app/agents/finops_decision_agent.py` | Evaluate every rule independently, keep every action | `DecisionOutput` |
-
-## Deterministic rules
-
-| Rule | Condition | Action |
-|---|---|---|
-| `R01_OWNER_MISSING` | No owner recorded | `TAGGING_FIX` |
-| `R02_REQUIRED_TAGS_MISSING` | Required tag missing | `TAGGING_FIX` |
-| `R03_BUDGET_THRESHOLD_BREACH` | Current spend > budget | `BUDGET_ESCALATION` |
-| `R04_LARGE_UNEXPLAINED_VARIANCE` | Increase >= HIGH band, no approved change | `INVESTIGATE_SPIKE` |
-| `R05_MODERATE_UNEXPLAINED_VARIANCE` | Increase in MEDIUM band, no approved change | `OWNER_REVIEW` |
-| `R06_VARIANCE_EXPLAINED_BY_APPROVED_CHANGE` | Increase in MEDIUM/HIGH band with approved change | `OWNER_REVIEW` |
-| `R07_NO_FINDINGS` | No other rule triggered, input valid | `NO_ACTION` |
-| `R00_INPUT_VALIDATION_FAILED` | Validation failed | none (no actionable recommendation) |
-| `R90_WORKFLOW_INCOMPLETE` | An agent output is missing | none (no actionable recommendation) |
-
-There is no priority hierarchy. Every rule runs, no rule suppresses another,
-and all triggered rules and actions stay in the output. Actions are reported in
-a fixed order (`TAGGING_FIX`, `BUDGET_ESCALATION`, `INVESTIGATE_SPIKE`,
-`OWNER_REVIEW`, `NO_ACTION`) so identical input produces identical output.
-
-Guardrails: the system never shuts down, resizes or stops a resource, and has no
-billing or financial authority.
-
-## Sample scenarios
-
-| Scenario | Condition | Expected actions |
-|---|---|---|
-| A `A_EXPECTED_GROWTH` | +20%, approved change `CHG-1042` | `OWNER_REVIEW` |
-| B `B_UNEXPLAINED_SPIKE` | +80%, no recorded change | `INVESTIGATE_SPIKE` |
-| C `C_BUDGET_BREACH` | +15%, spend above budget | `BUDGET_ESCALATION` |
-| D `D_SIMULTANEOUS_FINDINGS` | No owner, missing tags, budget breach, +130% unexplained | `TAGGING_FIX`, `BUDGET_ESCALATION`, `INVESTIGATE_SPIKE` |
-| E `E_NO_ACTION` | +2.67%, complete metadata, within budget | `NO_ACTION` |
-| F `F_MODERATE_UNEXPLAINED` | +37.5%, no recorded change | `OWNER_REVIEW` |
-
-## Workflow console (Phase 1.2)
-
-The working application explains its own workflow. The **Workflow console**
-card is visible before a run and is filled with real run data after a run:
-
-- **Execution flow**: business input, context builder, run-scoped shared
-  workflow context, the domain agents, rules/scoring/evidence, decision,
-  explanation and audit. Each stage shows its state for the current run:
-  `COMPLETED`, `PARTIALLY COMPLETED`, `FAILED`, `NOT EXECUTED` or `IDLE`.
-- **Run-scoped shared workflow context**: every context field, the component
-  that produces the value, the component that records it, and its value in
-  this run. The context is created per run and is not permanent memory; the
-  MVP keeps it in memory.
-- **Agent execution order and structured outputs**: the execution order,
-  each agent's responsibility, the input passed to it, the output returned
-  and recorded by the orchestrator, the run status, the summary and the
-  structured JSON output. Agents that did not run (for example after invalid
-  input) are marked as `NOT EXECUTED`.
-
-### Agent execution order and context updates
-
-The Context Builder initializes one run-scoped shared workflow context for
-each run. The orchestrator passes the required inputs and the active FinOps
-policy to the domain agents. Domain agents perform their assigned analysis and
-return structured outputs. The orchestrator records those outputs in the
-context. The FinOps Decision Agent receives the `WorkflowContext` directly and
-evaluates the available agent outputs.
-
-| Step | Agent | Receives | Returns | Recorded by |
+| Demo | Scenario | Expected action(s) | Route | What it shows |
 |---|---|---|---|---|
-| 1 | Cost Intake Agent | `cost_event`, policy | `validated_event`, `validation_result` | Orchestrator |
-| 2 | Variance Agent | `validated_event`, policy | `variance_metrics` | Orchestrator |
-| 3 | Ownership & Tagging Agent | `validated_event`, policy | `ownership_status` | Orchestrator |
-| 4 | Budget & Change Agent | `validated_event`, policy | `budget_flags`, `change_context` | Orchestrator |
-| 5 | FinOps Decision Agent | `WorkflowContext`, policy | `final_recommendation` | Orchestrator |
+| Normal review | `A_EXPECTED_GROWTH` | `OWNER_REVIEW` | `normal_review_path` | +20% increase covered by approved change `CHG-1042`; rule `R06`, priority MEDIUM, score 45. The owner confirms the result. |
+| Conditional / exception | `D_SIMULTANEOUS_FINDINGS` | `TAGGING_FIX`, `BUDGET_ESCALATION`, `INVESTIGATE_SPIKE` | `multi_finding_path` | No owner, missing tags, budget breach and +130% unexplained. Rules `R01` to `R04`, priority HIGH, score 95. One route prepares three follow-ups and keeps every action. |
+| LLM / fallback | `B_UNEXPLAINED_SPIKE` | `INVESTIGATE_SPIKE` | `investigation_path` | +80% increase with no approved change; rule `R04`, priority HIGH, score 75. With `LLM_ENABLED=true`, Gemini adds a validated plain-language summary. If the provider is disabled or fails, the same deterministic explanation is returned and the fallback is recorded in metadata. |
 
-The Context Builder also sets `workflow_id`, `scenario_id`, `cost_event` and
-`submitted_at`. The orchestrator sets `status`, `errors`, `agent_outputs`,
-`explanation`, `audit_reference` and `completed_at`. The explanation service
-produces the explanation and the audit service produces the audit record; the
-orchestrator records them in the context.
+The other seeded scenarios are `C_BUDGET_BREACH` (`BUDGET_ESCALATION`),
+`E_NO_ACTION` (`NO_ACTION`) and `F_MODERATE_UNEXPLAINED` (`OWNER_REVIEW`).
 
-`AgentTrace` stores the step, agent name, status, summary, structured output,
-start time and duration. It does not store an execution-time input snapshot.
-The console shows **relevant input reconstructed from workflow context** for
-each executed agent. These details are reconstructed from the final workflow
-state after the run, not a record of the exact input received at execution
-time.
+## 13. Verified tests
 
-### Partial failures
+| Check | Command | Result |
+|---|---|---|
+| Backend tests | `cd backend && python -m pytest` (virtual environment active) | 228 passed |
+| Frontend tests | `cd frontend && npm test` | 27 passed |
+| Frontend build | `cd frontend && npm run build` | Successful (`tsc --noEmit` and `vite build`) |
 
-The Domain Agents stage status is derived from the recorded `agent_outputs`
-traces and the workflow state. It counts only the four domain agents (Cost
-Intake, Variance, Ownership & Tagging, Budget & Change). The FinOps Decision
-Agent is not included in this calculation. The console preserves the recorded
-execution order.
+Backend tests include policy and agent tests, API and CORS tests, LangGraph
+orchestration and routing tests, explanation and audit tests, and mocked
+Gemini tests. Frontend tests cover the workflow console states, LLM
+presentation and fallback messages, review results, recent reviews and audit
+detail. All Gemini calls in automated tests are mocked. The Phase 3.2 live
+Gemini execution result is listed in section 6.
 
-| Condition | Domain Agents stage status |
-|---|---|
-| All four domain agents have `COMPLETED` traces | `COMPLETED` |
-| One or more domain agents `FAILED` and at least one domain agent `COMPLETED` | `PARTIALLY COMPLETED` |
-| Domain agents `FAILED` and none `COMPLETED` | `FAILED` |
-| Input validation failed (`INVALID_INPUT`) before domain-agent analysis | `NOT EXECUTED` |
-| No workflow has run | `IDLE` |
+## 14. Limitations and non-goals
 
-Agents without a trace are shown as `NOT EXECUTED` in the agent timeline.
+Limitations:
 
-The existing cards show the recommendation (actions, priority, score, triggered
-rules and all evaluated rules), the explanation with evidence and limitations,
-and the audit reference.
-
-Where to find each answer in the application:
-
-| Reviewer question | Where to look |
-|---|---|
-| What starts this workflow? | Workflow console → Execution flow → Business input; the sample scenarios and the cost event form |
-| Which agents execute? | Workflow console → Agent execution order (status per agent) |
-| What is each agent responsible for? | Workflow console → Agent execution order → responsibility line |
-| What does each agent contribute? | Workflow console → Agent execution order → output summary and structured output (JSON); context table columns “Produced by” and “Recorded by” |
-| What is stored in the current workflow context? | Workflow console → Run-scoped shared workflow context |
-| Which rules or scores influence the decision? | FinOps recommendation → Triggered rules, all evaluated rules, priority and score |
-| Where is the final recommendation made? | FinOps recommendation (produced by the FinOps Decision Agent) |
-| What evidence explains the result? | Explanation → narrative, supporting evidence, limitations |
-| How can the run be audited? | Audit card, the Audit stage in the execution flow, and the audit trail table |
-
-Frontend tests cover successful execution, invalid input, partial domain-agent
-failure and total domain-agent failure. Run them with `cd frontend && npm test`.
-
-## Project structure
-
-```text
-docker-compose.yml             local Compose setup (backend + frontend)
-render.yaml                    Render Blueprint for the backend (Free plan)
-backend/
-  Dockerfile                   Python 3.12 slim image, uvicorn entry point
-  .dockerignore
-  app/
-    main.py                    FastAPI app, configurable CORS, health, PORT
-    config.py                  configurable FinOpsPolicy (thresholds, tags)
-    api/routes.py              HTTP endpoints
-    agents/                    five domain agents
-    models/                    cost event, agent outputs, context, explanation, audit, llm, catalogue
-    services/
-      context_builder.py       run-scoped WorkflowContext
-      workflow_graph.py        LangGraph StateGraph nodes, routes, LLM node, state, trace, guards
-      workflow_orchestrator.py public adapters (run_workflow, run_scenario)
-      explanation_service.py   grounded explanation
-      llm_service.py           bounded Gemini adapter (google-genai), prompt, validation, fallback
-      evidence.py              evidence from agent outputs
-      audit_service.py         audit record builder
-      stores.py                in-memory workflow and audit stores
-      sample_data.py           seeded anomalies and scenarios
-  tests/                       228 pytest tests (CORS, LangGraph routing and mocked Gemini LLM)
-  requirements.txt
-frontend/
-  Dockerfile                   Node 22 build stage + nginx runtime stage
-  .dockerignore
-  nginx.conf                   static serving + proxy for /api and /health
-  src/
-    App.tsx                    shell and data loading
-    api.ts                     typed API client, optional VITE_API_BASE_URL
-    types.ts                   shared types
-    components/                anomaly list, detail, trend, ownership, budget,
-                               review result, workflow console, event form,
-                               audit trail (shows LLM enhancement status)
-  tests/                       workflow console and LLM status tests (Node test runner)
-  vite.config.ts               dev proxy to the backend
-```
-
-## Configuration
-
-Backend environment variables:
-
-- `PORT` (default `8000`): listening port used when the backend starts with
-  `python -m app.main`. Render provides this variable. The Docker image still
-  listens on `8000`.
-- `AA014_CORS_ORIGINS` (default empty): comma-separated extra browser origins
-  allowed to call the API, for example the Vercel frontend origin. Entries are
-  trimmed, trailing slashes are removed, wildcard (`*`) entries are ignored,
-  and only plain `http` or `https` origins with a hostname are accepted.
-  Entries with paths, query strings, fragments or credentials are rejected.
-  The local development origins (`http://localhost:5173`,
-  `http://127.0.0.1:5173`, `http://localhost:4173`,
-  `http://127.0.0.1:4173`) are always allowed.
-- `AA014_MEDIUM_VARIANCE_PERCENT` (default `20`)
-- `AA014_HIGH_VARIANCE_PERCENT` (default `50`)
-- `AA014_MAX_PERIOD_DAYS` (default `31`)
-- `AA014_REQUIRED_TAGS` (default `environment,team,cost_center`)
-- `LLM_ENABLED` (default `false`): enables the controlled LLM explanation
-  enhancement when set to `true`, `1`, `yes` or `on`.
-- `LLM_PROVIDER` (default `gemini`): only `gemini` is supported.
-- `LLM_MODEL` (default `gemini-3.5-flash-lite`): exact Gemini model ID.
-- `LLM_API_KEY` (default empty): secret Gemini API key. Read only from the
-  backend process environment. Never set it in the frontend or commit it.
-- `LLM_TIMEOUT` (default `30`): request timeout in seconds, above `0` and at
-  most `120`.
-
-`.env.example` contains placeholders only. The backend does not read `.env`
-files itself; export the variables in the backend process environment.
-
-Frontend environment variables (read at build time unless noted):
-
-- `VITE_API_BASE_URL` (default empty): public backend origin used for every
-  API request. When empty, requests use the same-origin path `/api`. Do not
-  add `/api` to the value; trailing slashes are removed.
-- `AA014_API_TARGET` (default `http://127.0.0.1:8000`): target for the Vite
-  development proxy only.
-
-The active policy is visible at `GET /api/policy`.
-
-## Assumptions
-
-The Product Bible does not fix numeric bands or several edge cases. These
-decisions are documented in code:
-
-1. Severity bands are 20% and 50% (kept from the existing project code) and are
-   configurable. Severity uses the absolute size of the change; direction is
-   reported separately and only increases trigger anomaly rules.
-2. An approved planned change is represented by `planned_change = true`.
-   `change_reference` is optional supporting evidence; when it is absent the
-   explanation reports that limitation.
-3. A missing owner or a missing tag is a business finding, not invalid input.
-   It must still produce a recommendation (`TAGGING_FIX`).
-4. Budget breach is strict: spend must be greater than the threshold.
-5. Moderate unexplained growth (`R05`) is routed to `OWNER_REVIEW`, because the
-   Product Bible names only "large unexplained variance" for investigation.
-   This keeps small valid changes at `NO_ACTION`.
-6. `baseline_cost` must be greater than zero, otherwise percentage variance
-   cannot be calculated and the input is rejected.
-7. Cost periods longer than 31 days are rejected; the MVP reviews monthly
-   snapshots.
-8. Invalid or incomplete workflows return no action list. A "reliable looking"
-   recommendation is never produced from bad data.
-9. The controlled LLM is disabled by default and is an explanation
-   enhancement only. It cannot change decisions, rules, scores, priorities,
-   routes, actions or evidence.
-10. The LLM receives only bounded structured evidence, not the whole workflow
-    context. Its output is validated strictly and treated as untrusted text.
-    Every failure keeps the deterministic explanation.
-
-## Known limitations
-
-- In-memory storage: workflow contexts and audit records are kept in process
-  memory only. With Docker Compose they live in the backend container memory;
-  on Render they live in the backend instance memory. They are lost on
-  restart, redeployment or spin-down (including Render Free plan spin-down),
-  and they are not shared between instances. No persistent storage is used.
-- No authentication or production-grade access controls. The API is open;
-  single local analyst use. A public deployment is not suitable for sensitive
-  data.
-- Use synthetic demonstration data only. The seeded scenarios and anomalies are
-  for demonstration.
-- Live cloud billing integration is outside the current scope.
-- This application is an MVP, not a production FinOps platform.
+- Workflow contexts and audit records are stored in process memory only.
+  They are lost on restarts, redeploys or spin-down, and are not shared
+  between instances.
+- The data is synthetic sample data. The scenarios and anomalies are for
+  demonstration.
+- There is no live cloud billing integration.
+- There is no enterprise authentication or tenant isolation. The API is
+  open; everyone who uses a server sees the same review history. Do not use
+  real sensitive cost data on a public deployment.
+- The optional LLM adds a dependency on Gemini. It is disabled by default,
+  and every failure keeps the deterministic explanation.
+- LLM validation checks structure, types, required fields and limits. It does
+  not prove that every sentence matches the evidence semantically; the
+  deterministic fields stay authoritative.
+- Only Google Gemini with the `gemini-3.5-flash-lite` model is supported.
+- Graph trace, route context, LLM text and metadata are in memory only.
+  Audit records keep safe LLM metadata, not prompts, raw provider responses
+  or LLM text.
 - Severity bands and the priority score are configuration and heuristics, not
   financial forecasts.
-- The MVP does not model currency conversion, credits, discounts or commitment
-  accounting.
-- The graph trace and route context are kept in graph state and structured
-  logs only. The selected route is also stored in the in-memory audit record's
-  additive `route` field. None of this is stored in the workflow store or an
-  observability platform.
-- The controlled LLM enhancement (Phase 2.3) is optional and disabled by
-  default. It only rewrites deterministic findings in clearer language; the
-  deterministic explanation is always kept and shown. The LLM cannot change
-  decisions, rules, routes, priority, scores, actions or evidence.
-- Live Gemini validation succeeded for the minimal adapter request and full
-  scenarios A, B and E with `SUCCESS` / `PASSED`. One transient
-  `UNAVAILABLE` / `PROVIDER_UNAVAILABLE` response was observed and preserved
-  the deterministic fallback. Project-specific free-tier eligibility and quota
-  are not exposed by the API key; check Google AI Studio usage limits.
-- LLM output validation checks structure, types, required fields, maximum
-  lengths and reason count. It does not prove that every sentence matches the
-  evidence semantically; the prompt forbids new facts and the deterministic
-  fields stay authoritative and unchanged.
-- Only Google Gemini through the official `google-genai` SDK with the
-  `gemini-3.5-flash-lite` model is supported. The request uses Gemini JSON
-  output with a JSON schema and still validates the returned text with strict
-  Pydantic models.
-- LLM metadata is stored in memory only. Audit records store safe metadata
-  but not prompts, raw provider responses or LLM text; the validated LLM text
-  is in the workflow context's `explanation.llm` field. No LLM content is
-  persisted beyond the in-memory stores.
-- The API key stays in the backend process environment. It is never sent to
-  the frontend, written to logs, included in audit records or included in
-  Repomix output. If no key is configured or the provider fails, the
-  deterministic explanation is returned.
-- Docker runtime was not re-tested in Phase 2.3 because the Docker daemon was
-  unavailable. No deployment was made in Phase 2.3.
+- The system does not model currency conversion, credits, discounts or
+  commitment accounting.
+
+Non-goals:
+
+- The system does not shut down, resize, stop or change any cloud resource
+  or budget.
+- It does not make billing or financial decisions.
+- It is not a production FinOps platform.
+- It does not use RAG, a vector store, MCP, persistent memory, fine-tuning or
+  multiple LLM providers.
+
+## 15. Technical evolution
+
+1. **Deterministic sequential workflow (Phase 1.1):** five agents ran in a
+   fixed order with deterministic rules, evidence, explanation and in-memory
+   audit. Phase 1.2 added the workflow console; Phase 1.3 added Docker
+   Compose; Phase 1.4 added the cloud demo deployment.
+2. **LangGraph orchestration (Phase 2.1):** the sequential workflow moved into
+   one compiled `StateGraph`. Agents, rules, API contracts and UI stayed the
+   same.
+3. **Conditional routing (Phase 2.2):** one deterministic conditional edge
+   after the FinOps Decision Agent selects one of seven routes. Each route
+   builds a structured follow-up from existing outputs. All routes converge
+   on the shared explanation and audit nodes. Simultaneous findings are
+   preserved.
+4. **Controlled Gemini explanation enhancement (Phase 2.3):** one shared,
+   bounded `llm_explanation` node adds validated plain-language text above
+   the deterministic explanation. Output is strictly validated, fallback is
+   explicit, and all decisions stay deterministic.
+5. **Business-first product UI (Phase 3.1):** the interface presents review
+   outcomes in plain language, with five views, a recent reviews list, and an
+   advanced explainability and audit view. Technical metadata moved behind
+   that advanced view. Phase 3.2 validated the full product, live Gemini
+   execution, deployment and documentation.
